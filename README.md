@@ -142,13 +142,10 @@ python monitoring/dashboard_manager.py export --all
 python monitoring/dashboard_manager.py import monitoring/grafana/dashboards/data-pipeline-overview.json
 ```
 
-## 🎥 Demo Video
+## 🎥 Walkthrough
 
-Watch a 5-minute demo showing the complete pipeline in action:
+The pipeline end to end, in the order to run it:
 
-[![Demo Video](https://img.shields.io/badge/▶️_Watch_Demo-Google_Drive-blue?style=for-the-badge)](https://drive.google.com/file/d/1t4fgtmcU1nBDCjIeTbbeYqh0B7m_Pnv5/view?usp=drive_link)
-
-The demo covers:
 1. `docker compose up` - Starting all services
 2. Trigger Airflow DAG - Running the data pipeline
 3. Show MinIO buckets and Delta tables - Data lake exploration
