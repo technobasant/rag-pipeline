@@ -162,7 +162,7 @@ test-docker-coverage: .env.docker
 	docker compose exec airflow-scheduler python -m pytest tests/ -v --cov=src --cov-report=html --cov-report=term-missing
 
 # Demo workflow
-demo: clean setup build up
+demo: clean setup jars build up
 	@echo "Starting demo workflow..."
 	@sleep 45  # Wait for all services to initialize
 	@echo "Triggering Airflow DAG..."

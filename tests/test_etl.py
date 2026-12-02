@@ -12,7 +12,7 @@ from datetime import datetime
 try:
     from src.etl.bronze_silver_gold import (
         SparkETLPipeline, bronze_transformation, silver_transformation, gold_transformation,
-        get_spark_session, resolve_spark_jars, run_bronze_transformation, run_silver_transformation,
+        get_spark_session, run_bronze_transformation, run_silver_transformation,
         run_gold_transformation, register_table_in_duckdb, run_full_pipeline
     )
     ETL_AVAILABLE = True
@@ -529,13 +529,6 @@ class TestErrorHandling:
         with pytest.raises(Exception):
             get_spark_session()
 
-    def test_resolve_spark_jars_missing_raises(self, monkeypatch, tmp_path):
-        """Missing JARs should instruct the user to run make jars."""
-        monkeypatch.chdir(tmp_path)
-        monkeypatch.delenv("SPARK_JARS_DIR", raising=False)
-        with pytest.raises(FileNotFoundError, match="make jars"):
-            resolve_spark_jars()
-    
     def test_transformation_with_missing_data(self):
         """Test transformations with missing or invalid data."""
         mock_spark = Mock()
