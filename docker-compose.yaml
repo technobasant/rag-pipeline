@@ -1,9 +1,18 @@
 version: '3.8'
 
 services:
-  # MinIO - S3-compatible object storage
+  # MinIO - S3-compatible object storage. MinIO no longer publishes images
+  # (Docker Hub minio/minio and minio/mc 404), so both are built from the pinned
+  # upstream git tags by docker/minio/Dockerfile. The first `make up` compiles
+  # them, which takes a few minutes.
   minio:
-    image: minio/minio:latest
+    build:
+      context: ./docker/minio
+      target: minio
+      args:
+        MINIO_RELEASE: RELEASE.2025-09-07T16-13-09Z
+        MC_RELEASE: RELEASE.2025-08-13T08-35-41Z
+    image: rag-pipeline-minio:RELEASE.2025-09-07T16-13-09Z
     container_name: minio
     ports:
       - "9000:9000"
@@ -22,7 +31,12 @@ services:
 
   # Create MinIO buckets
   minio-setup:
-    image: minio/mc:latest
+    build:
+      context: ./docker/minio
+      target: mc
+      args:
+        MC_RELEASE: RELEASE.2025-08-13T08-35-41Z
+    image: rag-pipeline-mc:RELEASE.2025-08-13T08-35-41Z
     depends_on:
       - minio
     entrypoint: >
