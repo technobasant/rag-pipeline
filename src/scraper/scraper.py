@@ -57,7 +57,8 @@ class RobotChecker:
                 self.logger.info("Loaded robots.txt", robots_url=robots_url)
             except Exception as e:
                 self.logger.warning("Failed to load robots.txt", robots_url=robots_url, error=str(e))
-                # Create permissive robot parser if robots.txt fails
+                # Fails closed: a RobotFileParser that was never read denies every URL
+                # (can_fetch returns False), so nothing is fetched from this host.
                 rp = RobotFileParser()
                 rp.set_url(robots_url)
                 self.robots_cache[base_url] = rp
