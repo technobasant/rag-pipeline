@@ -39,13 +39,23 @@ services:
     image: rag-pipeline-mc:RELEASE.2025-08-13T08-35-41Z
     depends_on:
       - minio
+    # Must share minio's network to resolve it. Fails (non-zero exit) if MinIO
+    # cannot be reached within 60 s or if the bucket cannot be created, and the
+    # bucket stays private. `mc mb` on an unknown alias would create a local
+    # directory and still exit 0, hence the explicit alias check under `set -e`.
     entrypoint: >
       /bin/sh -c "
-      /usr/bin/mc alias set myminio http://minio:9000 minioadmin minioadmin;
-      /usr/bin/mc mb myminio/datalake;
-      /usr/bin/mc policy set public myminio/datalake;
-      exit 0;
+      set -e;
+      i=0;
+      until /usr/bin/mc alias set myminio http://minio:9000 minioadmin minioadmin; do
+      i=$$((i+1));
+      if [ $$i -ge 30 ]; then echo 'minio-setup: MinIO not reachable after 60 s' >&2; exit 1; fi;
+      sleep 2;
+      done;
+      /usr/bin/mc mb --ignore-existing myminio/datalake;
       "
+    restart: "no"
+    networks: [backend]
 
   # PostgreSQL for Airflow metadata
   postgres:
@@ -203,8 +213,15 @@ services:
       - IS_PERSISTENT=TRUE
       - CHROMA_DB_IMPL=duckdb
       - PERSIST_DIRECTORY=/chroma/chroma-data
+    # The Chroma image has no curl, wget or python, only bash. Probe the
+    # heartbeat over bash's /dev/tcp. The v1 API answers 410 Gone in Chroma 1.x,
+    # so this uses /api/v2/heartbeat.
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/heartbeat"]
+      test:
+        - CMD
+        - bash
+        - -c
+        - "exec 3<>/dev/tcp/127.0.0.1/8000 && printf 'GET /api/v2/heartbeat HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200 '"
       interval: 30s
       timeout: 10s
       retries: 3
@@ -212,7 +229,9 @@ services:
 
   # Ollama LLM server
   ollama:
-    image: ollama/ollama:latest
+    # Pinned: latest dropped curl and wget from the image (0.40.19 is the
+    # release this was verified with), which broke the entrypoint and healthcheck.
+    image: ollama/ollama:0.40.19
     container_name: ollama
     ports:
       - "11434:11434"
@@ -223,7 +242,7 @@ services:
       - ./ollama-entrypoint.sh:/ollama-entrypoint.sh:ro
       - ollama_data:/root/.ollama
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:11434"]
+      test: ["CMD", "ollama", "list"]
       interval: 30s
       timeout: 10s
       retries: 5
@@ -365,8 +384,9 @@ services:
       - "3001:3000"
     depends_on:
       - marquez
+    # The marquez-web image has wget but no curl.
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:3000"]
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3000"]
       interval: 30s
       timeout: 10s
       retries: 5

@@ -33,7 +33,7 @@ curl "http://localhost:8001/ask?question=What%20is%20Python%3F"
 
 MinIO no longer publishes container images, so the first `make up` builds the pinned MinIO server and `mc` releases from their upstream git tags with [`docker/minio/Dockerfile`](docker/minio/Dockerfile). That compiles two Go programs (a few minutes, needs access to github.com and the Go module proxy); later runs reuse the images.
 
-`make run_all` runs the scrape, ETL and embedding steps directly in the Airflow scheduler container. To run the same steps as an Airflow DAG instead, open the Airflow UI, unpause `scrape_etl_embed_dag` (DAGs start paused) and trigger it.
+`make run_all` first waits (up to 15 minutes) until every service with a healthcheck is healthy and Ollama has pulled its two models (about 570 MB on the first run), then runs the scrape, ETL and embedding steps directly in the Airflow scheduler container. To run the same steps as an Airflow DAG instead, open the Airflow UI, unpause `scrape_etl_embed_dag` (DAGs start paused) and trigger it.
 
 ## 📋 Prerequisites
 

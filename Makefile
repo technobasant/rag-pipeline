@@ -115,7 +115,8 @@ serve:
 
 run_all: up jars
 	@echo "Executing full pipeline..."
-	@sleep 30  # Wait for services to be ready
+	@echo "Waiting for services (healthchecks, Ollama models)..."
+	@./scripts/wait-ready.sh
 	@echo "Step 1: Scraping data..."
 	@$(MAKE) scrape
 	@echo "Step 2: Running ETL..."
