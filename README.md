@@ -208,6 +208,31 @@ isort --check-only src/ tests/
 pytest tests/ -v --cov=src
 ```
 
+## Use this in your system
+
+### The problem
+
+Getting scraped documentation into a RAG API through a layered lake (Bronze, Silver, Gold), with each step's lineage recorded as OpenLineage events and the pipeline and the API observable in Prometheus and Grafana.
+
+### What to copy
+
+| File | What it does | What to change for your system |
+|---|---|---|
+| [`sample_config/site.yaml`](sample_config/site.yaml) | The scrape contract: base URL, delay and concurrency, robots.txt compliance, content and removal selectors | `base_url`, the selectors for your site's layout, the delay |
+| [`src/scraper/scraper.py`](src/scraper/scraper.py) | `RobotChecker` and `WebScraper`: robots.txt check before every fetch, URL normalisation, content extraction driven by the config | The config path; the extraction if your pages are not server-rendered (see `src/scraper/playwright_scraper.py`) |
+| [`src/etl/bronze_silver_gold.py`](src/etl/bronze_silver_gold.py) | The three layers in PySpark: Bronze joins raw text and metadata, Silver cleans and normalises, Gold chunks | Paths, schemas and the cleaning rules |
+| [`src/embeddings/embedder.py`](src/embeddings/embedder.py) | `chunk_text` (size and overlap), `EmbeddingGenerator` and `ChromaVectorStore` | Chunk size and overlap, the embedding model, the collection |
+| [`src/common/llm_client.py`](src/common/llm_client.py) | One client for embeddings and completions: LiteLLM when installed, the Ollama Python client otherwise | The provider variables under "LLM Integration (LiteLLM)" |
+| [`src/common/lineage.py`](src/common/lineage.py) | `LineageTracker`: OpenLineage events with dataset helpers for MinIO, Spark and Chroma, sent to Marquez | The namespace and the Marquez URL |
+| [`airflow/dags/scrape_etl_embed_dag.py`](airflow/dags/scrape_etl_embed_dag.py) | `scrape_etl_embed_dag`: scrape, Bronze, Silver, Gold, embed, then `validate_pipeline_completion` | The callables, the schedule and the retry settings |
+| [`src/api/main.py`](src/api/main.py) | Take `create_rag_prompt`, `distance_to_similarity` and the `/similarity/validate` endpoint, which reports hit counts per similarity threshold for a query | The prompt, and the thresholds in the request |
+| [`tests/test_similarity_search_validation.py`](tests/test_similarity_search_validation.py) | HTTP-level tests of similarity search against a running API, including a query that should not match the knowledge base | `API_BASE_URL` and `TEST_QUERIES` |
+| [`monitoring/prometheus.yml`](monitoring/prometheus.yml), [`monitoring/grafana/dashboards/rag-observability.json`](monitoring/grafana/dashboards/rag-observability.json) | Prometheus scrape config and the RAG dashboard, provisioned from files | Targets and the metric names your API exports |
+
+### What this does not cover
+
+The README lists what is not built yet under Future Enhancements: advanced RAG with reranking and hybrid search, real-time streaming data ingestion, distributed Spark processing on Kubernetes, and Helm charts for production deployment. The credentials in the templates are local development defaults, and the Airflow Fernet key and webserver secret key must be set for any real deployment (Configuration).
+
 ## 🚀 Future Enhancements
 
 - [ ] Kubernetes Helm charts for production deployment
