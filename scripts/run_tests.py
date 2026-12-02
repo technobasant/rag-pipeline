@@ -58,7 +58,7 @@ def run_command(cmd, description):
 
 def run_unit_tests(verbose=False, coverage=False):
     """Run unit tests."""
-    cmd = ['python', '-m', 'pytest', 'tests/', '-m', 'unit']
+    cmd = [sys.executable, '-m', 'pytest', 'tests/', '-m', 'unit']
     
     if verbose:
         cmd.append('-v')
@@ -71,7 +71,7 @@ def run_unit_tests(verbose=False, coverage=False):
 
 def run_integration_tests(verbose=False):
     """Run integration tests."""
-    cmd = ['python', '-m', 'pytest', 'tests/', '-m', 'integration']
+    cmd = [sys.executable, '-m', 'pytest', 'tests/', '-m', 'integration']
     
     if verbose:
         cmd.append('-v')
@@ -87,7 +87,7 @@ def run_specific_module_tests(module, verbose=False):
         print(f"❌ Test file not found: {test_file}")
         return False
     
-    cmd = ['python', '-m', 'pytest', test_file]
+    cmd = [sys.executable, '-m', 'pytest', test_file]
     
     if verbose:
         cmd.append('-v')
@@ -97,7 +97,7 @@ def run_specific_module_tests(module, verbose=False):
 
 def run_all_tests(verbose=False, coverage=False):
     """Run all tests."""
-    cmd = ['python', '-m', 'pytest', 'tests/']
+    cmd = [sys.executable, '-m', 'pytest', 'tests/']
     
     if verbose:
         cmd.append('-v')
@@ -113,14 +113,14 @@ def run_linting():
     success = True
     
     # Run flake8 if available
-    if run_command(['python', '-m', 'flake8', 'src/', 'tests/'], "Flake8 Linting"):
+    if run_command([sys.executable, '-m', 'flake8', 'src/', 'tests/'], "Flake8 Linting"):
         print("✅ Flake8 linting passed")
     else:
         print("⚠️  Flake8 not available or failed")
         success = False
     
     # Run black check if available
-    if run_command(['python', '-m', 'black', '--check', 'src/', 'tests/'], "Black Code Formatting Check"):
+    if run_command([sys.executable, '-m', 'black', '--check', 'src/', 'tests/'], "Black Code Formatting Check"):
         print("✅ Black formatting check passed")
     else:
         print("⚠️  Black not available or formatting issues found")
@@ -131,7 +131,7 @@ def run_linting():
 
 def run_type_checking():
     """Run type checking with mypy."""
-    return run_command(['python', '-m', 'mypy', 'src/'], "MyPy Type Checking")
+    return run_command([sys.executable, '-m', 'mypy', 'src/'], "MyPy Type Checking")
 
 
 def generate_test_report():
@@ -141,7 +141,7 @@ def generate_test_report():
     print("="*60)
     
     cmd = [
-        'python', '-m', 'pytest', 'tests/',
+        sys.executable, '-m', 'pytest', 'tests/',
         '--cov=src',
         '--cov-report=html:htmlcov',
         '--cov-report=xml:coverage.xml',

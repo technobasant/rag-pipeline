@@ -14,6 +14,7 @@ from ..common.config import MinIOClient, config
 import pyspark.sql.functions as F
 import pyspark.sql.types as T
 from src.catalog.duckdb_catalog import create_catalog
+from .spark_jars import resolve_spark_jars
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -41,7 +42,7 @@ COMPUTE_ENGINE = os.environ.get("COMPUTE_ENGINE", "spark").lower()
 def get_spark_session(app_name="ETL-Pipeline"):
     return SparkSession.builder \
         .appName(app_name) \
-        .config("spark.jars", "jars/hadoop-aws-3.3.4.jar,jars/hadoop-common-3.3.4.jar,jars/aws-java-sdk-bundle-1.12.262.jar") \
+        .config("spark.jars", resolve_spark_jars()) \
         .config("spark.hadoop.fs.s3a.endpoint", os.getenv("MINIO_ENDPOINT")) \
         .config("spark.hadoop.fs.s3a.access.key", os.getenv("MINIO_ACCESS_KEY")) \
         .config("spark.hadoop.fs.s3a.secret.key", os.getenv("MINIO_SECRET_KEY")) \

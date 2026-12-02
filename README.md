@@ -11,7 +11,7 @@ An end-to-end, locally runnable scrape-to-RAG lakehouse. It scrapes a public doc
 - **Orchestration:** Apache Airflow 2.8 (`scrape_etl_embed_dag`: scrape → bronze → silver → gold → embed)
 - **Scraping:** requests + BeautifulSoup with robots.txt checks; optional Playwright engine for JavaScript-rendered pages (`SCRAPER_ENGINE`)
 - **Object storage:** MinIO (S3-compatible), `datalake` bucket with `raw/`, `bronze/`, `silver/` and `gold/` prefixes
-- **Transforms:** Apache Spark 3.5 (PySpark) writing Parquet for each layer
+- **Transforms:** Apache Spark 3.5 (PySpark) writing Parquet for each layer. The ETL's `SparkSession` runs in local mode inside the Airflow container: the `spark-master` and `spark-worker` services in the compose file start and register, but the pipeline does not use them (they sit on a different Docker network from Airflow, and no master URL is passed to the session)
 - **Catalog:** DuckDB views over the lake layers (`data/catalog.duckdb`, created on the first run)
 - **Embeddings and vector store:** `all-MiniLM-L6-v2` embeddings served by Ollama, stored in Chroma
 - **LLM and API:** FastAPI (`/ask`, `/ask/stream`, `/search`, `/health`, `/metrics`, `/chat` web UI) calling Ollama (`qwen3:0.6b` by default) through `src/common/llm_client.py`, which uses LiteLLM when it is installed and the Ollama Python client otherwise
@@ -22,20 +22,18 @@ An end-to-end, locally runnable scrape-to-RAG lakehouse. It scrapes a public doc
 ## 🚀 Quick Start
 
 ```bash
-# 1. Create the local env files (.env.docker, env.docker, .env) from the tracked *.example templates
 make setup
-
-# 2. Build the images and start all services
+make jars
 make up
-
-# 3. Run the full pipeline: scrape → Bronze/Silver/Gold ETL → embeddings into Chroma
 make run_all
 
-# 4. Ask the RAG API a question
+# Ask the RAG API a question
 curl "http://localhost:8001/ask?question=What%20is%20Python%3F"
 ```
 
-`make run_all` runs the scrape, ETL and embedding steps directly in the Airflow scheduler container. To run the same steps as an Airflow DAG instead, open the Airflow UI, unpause `scrape_etl_embed_dag` (DAGs start paused) and trigger it.
+MinIO no longer publishes container images, so the first `make up` builds the pinned MinIO server and `mc` releases from their upstream git tags with [`docker/minio/Dockerfile`](docker/minio/Dockerfile). That compiles two Go programs (a few minutes, needs access to github.com and the Go module proxy); later runs reuse the images.
+
+`make run_all` first waits (up to 15 minutes) until every service with a healthcheck is healthy and Ollama has pulled its two models (about 570 MB on the first run), then runs the scrape, ETL and embedding steps directly in the Airflow scheduler container. To run the same steps as an Airflow DAG instead, open the Airflow UI, unpause `scrape_etl_embed_dag` (DAGs start paused) and trigger it.
 
 ## 📋 Prerequisites
 
@@ -43,7 +41,7 @@ curl "http://localhost:8001/ask?question=What%20is%20Python%3F"
 - Make
 - 4GB+ RAM available for containers
 - Internet connection for scraping
-- Spark/Hadoop S3 JARs in `jars/` for the ETL step (not committed because of their size; see [JARS_README.md](JARS_README.md))
+- Spark/Hadoop S3 JARs via `make jars` before ETL (not committed because of their size; details in [JARS_README.md](JARS_README.md))
 
 ## 🛠️ Development
 
@@ -113,8 +111,10 @@ The containers read `.env.docker`, which `make setup` creates from the tracked `
 make test
 
 # Test individual components
-docker-compose exec airflow-scheduler python -m pytest tests/test_scraper.py -v
+docker compose exec airflow-scheduler python -m pytest tests/test_scraper.py -v
 ```
+
+`make test` runs the unit-suite dependencies in a throwaway [uv](https://docs.astral.sh/uv/) environment when `uv` is installed, and with `python3` otherwise (install `pytest` and the packages in `.github/workflows/ci.yml` first in that case). Point it at your own interpreter with `make test PYTHON=.venv/bin/python`.
 
 ## 📈 Monitoring
 
@@ -178,8 +178,8 @@ make down && make clean && make up
 make logs
 
 # Specific service logs
-docker-compose logs -f airflow-scheduler
-docker-compose logs -f rag-api
+docker compose logs -f airflow-scheduler
+docker compose logs -f rag-api
 ```
 
 ## 🚧 Implemented Nice-to-Have Features

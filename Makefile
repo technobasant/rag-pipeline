@@ -1,4 +1,18 @@
-.PHONY: help setup build up down clean logs scrape etl embed serve run_all test test-unit test-integration test-coverage test-report test-scraper test-etl test-embeddings test-api test-dag demo
+.PHONY: help setup jars build up down clean logs scrape etl embed serve run_all test test-unit test-integration test-coverage test-report test-scraper test-etl test-embeddings test-api test-dag demo
+
+# Hosts often have python3 but no `python`. Unless PYTHON is set, tests run in
+# a throwaway uv environment holding only the unit-suite dependencies (the set
+# CI uses) when uv is installed, and with python3 otherwise, which then needs
+# those packages already. Use your own interpreter with:
+#   make test PYTHON=.venv/bin/python
+UNIT_TEST_DEPS := pytest pytest-mock pandas pyyaml requests fastapi httpx structlog prometheus-client python-dotenv beautifulsoup4 minio
+ifeq ($(origin PYTHON),undefined)
+PYTHON := python3
+ifneq ($(shell command -v uv 2>/dev/null),)
+TEST_PYTHON ?= uv run --no-project --python 3.12 $(addprefix --with ,$(UNIT_TEST_DEPS)) python
+endif
+endif
+TEST_PYTHON ?= $(PYTHON)
 
 # Default target
 help:
@@ -6,8 +20,9 @@ help:
 	@echo ""
 	@echo "Setup Commands:"
 	@echo "  setup     - Create local env files (.env.docker, env.docker, .env) from their .example templates"
+	@echo "  jars      - Download Spark/Hadoop S3 JARs into jars/ (required before ETL)"
 	@echo "  build     - Build all Docker images"
-	@echo "  up        - Start all services with docker-compose"
+	@echo "  up        - Start all services with docker compose"
 	@echo "  down      - Stop all services"
 	@echo "  clean     - Clean up data, logs, and Docker volumes"
 	@echo ""
@@ -45,15 +60,19 @@ $(ENV_FILES):
 
 setup: $(ENV_FILES)
 	@echo "Environment setup complete!"
+	@echo "Download ETL JARs with: make jars"
+
+jars:
+	./scripts/fetch-jars.sh
 
 # Docker operations
 build: .env.docker
 	@echo "Building Docker images..."
-	docker-compose build
+	docker compose build
 
 up: .env.docker
 	@echo "Starting all services..."
-	docker-compose up -d
+	docker compose up -d
 	@echo "Services started. Access points (credentials are local development defaults):"
 	@echo "  - Airflow UI: http://localhost:8080 (airflow/airflow)"
 	@echo "  - Spark Master UI: http://localhost:8081"
@@ -63,40 +82,41 @@ up: .env.docker
 
 down: .env.docker
 	@echo "Stopping all services..."
-	docker-compose down
+	docker compose down
 
 clean: .env.docker
 	@echo "Cleaning up data, logs, and Docker volumes..."
-	docker-compose down -v
+	docker compose down -v
 	docker system prune -f
 	rm -rf data/raw/* data/bronze/* data/silver/* data/gold/* lineage/*
 	@echo "Cleanup complete!"
 
 logs: .env.docker
 	@echo "Showing logs from all services..."
-	docker-compose logs -f
+	docker compose logs -f
 
 # Pipeline execution
 scrape: .env.docker
 	@echo "Running web scraper..."
-	docker-compose exec airflow-scheduler python -m src.scraper.scraper
+	docker compose exec airflow-scheduler python -m src.scraper.scraper
 
-etl: .env.docker
+etl: .env.docker jars
 	@echo "Running ETL pipeline..."
-	docker-compose exec airflow-scheduler python -m src.etl.bronze_silver_gold
+	docker compose exec airflow-scheduler python -m src.etl.bronze_silver_gold
 
 embed: .env.docker
 	@echo "Generating embeddings..."
-	docker-compose exec airflow-scheduler python -m src.embeddings.embedder
+	docker compose exec airflow-scheduler python -m src.embeddings.embedder
 
 serve:
 	@echo "Starting RAG API server..."
 	@echo "API will be available at http://localhost:8001"
 	@echo "API documentation at http://localhost:8001/docs"
 
-run_all: up
+run_all: up jars
 	@echo "Executing full pipeline..."
-	@sleep 30  # Wait for services to be ready
+	@echo "Waiting for services (healthchecks, Ollama models)..."
+	@./scripts/wait-ready.sh
 	@echo "Step 1: Scraping data..."
 	@$(MAKE) scrape
 	@echo "Step 2: Running ETL..."
@@ -109,55 +129,55 @@ run_all: up
 # Testing
 test:
 	@echo "Running all tests..."
-	./scripts/run_tests.py all -v
+	$(TEST_PYTHON) scripts/run_tests.py all -v
 
 test-unit:
 	@echo "Running unit tests..."
-	./scripts/run_tests.py unit -v
+	$(TEST_PYTHON) scripts/run_tests.py unit -v
 
 test-integration:
 	@echo "Running integration tests..."
-	./scripts/run_tests.py integration -v
+	$(TEST_PYTHON) scripts/run_tests.py integration -v
 
 test-coverage:
 	@echo "Running tests with coverage..."
-	./scripts/run_tests.py unit -v -c
+	$(TEST_PYTHON) scripts/run_tests.py unit -v -c
 
 test-report:
 	@echo "Generating comprehensive test report..."
-	./scripts/run_tests.py report
+	$(TEST_PYTHON) scripts/run_tests.py report
 
 test-scraper:
 	@echo "Running scraper module tests..."
-	./scripts/run_tests.py scraper -v
+	$(TEST_PYTHON) scripts/run_tests.py scraper -v
 
 test-etl:
 	@echo "Running ETL pipeline tests..."
-	./scripts/run_tests.py etl -v
+	$(TEST_PYTHON) scripts/run_tests.py etl -v
 
 test-embeddings:
 	@echo "Running embeddings module tests..."
-	./scripts/run_tests.py embeddings -v
+	$(TEST_PYTHON) scripts/run_tests.py embeddings -v
 
 test-api:
 	@echo "Running API tests..."
-	./scripts/run_tests.py api -v
+	$(TEST_PYTHON) scripts/run_tests.py api -v
 
 test-dag:
 	@echo "Running Airflow DAG tests..."
-	./scripts/run_tests.py dag -v
+	$(TEST_PYTHON) scripts/run_tests.py dag -v
 
 # Testing in Docker (alternative approach)
 test-docker: .env.docker
 	@echo "Running tests in Docker container..."
-	docker-compose exec airflow-scheduler python -m pytest tests/ -v
+	docker compose exec airflow-scheduler python -m pytest tests/ -v
 
 test-docker-coverage: .env.docker
 	@echo "Running tests with coverage in Docker..."
-	docker-compose exec airflow-scheduler python -m pytest tests/ -v --cov=src --cov-report=html --cov-report=term-missing
+	docker compose exec airflow-scheduler python -m pytest tests/ -v --cov=src --cov-report=html --cov-report=term-missing
 
 # Demo workflow
-demo: clean setup build up
+demo: clean setup jars build up
 	@echo "Starting demo workflow..."
 	@sleep 45  # Wait for all services to initialize
 	@echo "Triggering Airflow DAG..."
@@ -176,7 +196,7 @@ demo: clean setup build up
 # Development helpers
 install-deps:
 	@echo "Installing Python dependencies locally..."
-	pip install -r requirements.txt
+	$(PYTHON) -m pip install -r requirements.txt
 
 format:
 	@echo "Formatting code with black..."
@@ -189,7 +209,7 @@ lint:
 # Monitoring and debugging
 status: .env.docker
 	@echo "Service status:"
-	docker-compose ps
+	docker compose ps
 
 health:
 	@echo "Health check for all services:"
