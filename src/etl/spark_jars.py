@@ -18,7 +18,7 @@ def _spark_jar_search_directories():
     directories.extend(
         [
             Path("/opt/airflow/jars"),
-            Path("/opt/bitnami/spark/jars"),
+            Path("/opt/spark/extra-jars"),
             Path("jars"),
             Path(__file__).resolve().parents[2] / "jars",
         ]

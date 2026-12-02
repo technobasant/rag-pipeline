@@ -50,22 +50,25 @@ services:
     networks: [backend]
 
   # Spark Master
+  # The official Apache image runs as uid 185 (spark) and has no SPARK_MODE
+  # switch, so master and worker are started explicitly. The S3 JARs mount to
+  # /opt/spark/extra-jars: /opt/spark/jars holds Spark's own JARs and must not
+  # be mounted over. The tag matches pyspark==3.5.5 (requirements.txt).
   spark-master:
-    image: bitnami/spark:3.5
+    image: apache/spark:3.5.5-scala2.12-java17-python3-ubuntu
     container_name: spark-master
-    environment:
-      - SPARK_MODE=master
-      - SPARK_RPC_AUTHENTICATION_ENABLED=no
-      - SPARK_RPC_ENCRYPTION_ENABLED=no
-      - SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED=no
-      - SPARK_SSL_ENABLED=no
+    command:
+      - /opt/spark/bin/spark-class
+      - org.apache.spark.deploy.master.Master
+      - --host
+      - spark-master
     ports:
       - "8081:8080"  # Spark Master Web UI
       - "7077:7077"  # Spark Master port
     volumes:
       - ./src:/opt/spark/src
       - ./data:/opt/spark/data
-      - ./jars:/opt/bitnami/spark/jars
+      - ./jars:/opt/spark/extra-jars
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080"]
       interval: 30s
@@ -74,23 +77,21 @@ services:
 
   # Spark Worker
   spark-worker:
-    image: bitnami/spark:3.5
+    image: apache/spark:3.5.5-scala2.12-java17-python3-ubuntu
     container_name: spark-worker
     depends_on:
       - spark-master
+    command:
+      - /opt/spark/bin/spark-class
+      - org.apache.spark.deploy.worker.Worker
+      - spark://spark-master:7077
     environment:
-      - SPARK_MODE=worker
-      - SPARK_MASTER_URL=spark://spark-master:7077
       - SPARK_WORKER_MEMORY=2G
       - SPARK_WORKER_CORES=2
-      - SPARK_RPC_AUTHENTICATION_ENABLED=no
-      - SPARK_RPC_ENCRYPTION_ENABLED=no
-      - SPARK_LOCAL_STORAGE_ENCRYPTION_ENABLED=no
-      - SPARK_SSL_ENABLED=no
     volumes:
       - ./src:/opt/spark/src
       - ./data:/opt/spark/data
-      - ./jars:/opt/bitnami/spark/jars
+      - ./jars:/opt/spark/extra-jars
 
   # Airflow webserver
   airflow-webserver:

@@ -1,5 +1,19 @@
 .PHONY: help setup jars build up down clean logs scrape etl embed serve run_all test test-unit test-integration test-coverage test-report test-scraper test-etl test-embeddings test-api test-dag demo
 
+# Hosts often have python3 but no `python`. Unless PYTHON is set, tests run in
+# a throwaway uv environment holding only the unit-suite dependencies (the set
+# CI uses) when uv is installed, and with python3 otherwise, which then needs
+# those packages already. Use your own interpreter with:
+#   make test PYTHON=.venv/bin/python
+UNIT_TEST_DEPS := pytest pytest-mock pandas pyyaml requests fastapi httpx structlog prometheus-client python-dotenv beautifulsoup4 minio
+ifeq ($(origin PYTHON),undefined)
+PYTHON := python3
+ifneq ($(shell command -v uv 2>/dev/null),)
+TEST_PYTHON ?= uv run --no-project --python 3.12 $(addprefix --with ,$(UNIT_TEST_DEPS)) python
+endif
+endif
+TEST_PYTHON ?= $(PYTHON)
+
 # Default target
 help:
 	@echo "Data-Scrape-to-RAG Lakehouse - Development Commands"
@@ -114,43 +128,43 @@ run_all: up jars
 # Testing
 test:
 	@echo "Running all tests..."
-	./scripts/run_tests.py all -v
+	$(TEST_PYTHON) scripts/run_tests.py all -v
 
 test-unit:
 	@echo "Running unit tests..."
-	./scripts/run_tests.py unit -v
+	$(TEST_PYTHON) scripts/run_tests.py unit -v
 
 test-integration:
 	@echo "Running integration tests..."
-	./scripts/run_tests.py integration -v
+	$(TEST_PYTHON) scripts/run_tests.py integration -v
 
 test-coverage:
 	@echo "Running tests with coverage..."
-	./scripts/run_tests.py unit -v -c
+	$(TEST_PYTHON) scripts/run_tests.py unit -v -c
 
 test-report:
 	@echo "Generating comprehensive test report..."
-	./scripts/run_tests.py report
+	$(TEST_PYTHON) scripts/run_tests.py report
 
 test-scraper:
 	@echo "Running scraper module tests..."
-	./scripts/run_tests.py scraper -v
+	$(TEST_PYTHON) scripts/run_tests.py scraper -v
 
 test-etl:
 	@echo "Running ETL pipeline tests..."
-	./scripts/run_tests.py etl -v
+	$(TEST_PYTHON) scripts/run_tests.py etl -v
 
 test-embeddings:
 	@echo "Running embeddings module tests..."
-	./scripts/run_tests.py embeddings -v
+	$(TEST_PYTHON) scripts/run_tests.py embeddings -v
 
 test-api:
 	@echo "Running API tests..."
-	./scripts/run_tests.py api -v
+	$(TEST_PYTHON) scripts/run_tests.py api -v
 
 test-dag:
 	@echo "Running Airflow DAG tests..."
-	./scripts/run_tests.py dag -v
+	$(TEST_PYTHON) scripts/run_tests.py dag -v
 
 # Testing in Docker (alternative approach)
 test-docker: .env.docker
@@ -181,7 +195,7 @@ demo: clean setup jars build up
 # Development helpers
 install-deps:
 	@echo "Installing Python dependencies locally..."
-	pip install -r requirements.txt
+	$(PYTHON) -m pip install -r requirements.txt
 
 format:
 	@echo "Formatting code with black..."

@@ -112,6 +112,8 @@ make test
 docker compose exec airflow-scheduler python -m pytest tests/test_scraper.py -v
 ```
 
+`make test` runs the unit-suite dependencies in a throwaway [uv](https://docs.astral.sh/uv/) environment when `uv` is installed, and with `python3` otherwise (install `pytest` and the packages in `.github/workflows/ci.yml` first in that case). Point it at your own interpreter with `make test PYTHON=.venv/bin/python`.
+
 ## 📈 Monitoring
 
 - **Airflow UI**: Monitor DAG execution and logs
