@@ -1,4 +1,4 @@
-.PHONY: help setup build up down clean logs scrape etl embed serve run_all test test-unit test-integration test-coverage test-report test-scraper test-etl test-embeddings test-api test-dag demo
+.PHONY: help setup jars build up down clean logs scrape etl embed serve run_all test test-unit test-integration test-coverage test-report test-scraper test-etl test-embeddings test-api test-dag demo
 
 # Default target
 help:
@@ -6,8 +6,9 @@ help:
 	@echo ""
 	@echo "Setup Commands:"
 	@echo "  setup     - Create local env files (.env.docker, env.docker, .env) from their .example templates"
+	@echo "  jars      - Download Spark/Hadoop S3 JARs into jars/ (required before ETL)"
 	@echo "  build     - Build all Docker images"
-	@echo "  up        - Start all services with docker-compose"
+	@echo "  up        - Start all services with docker compose"
 	@echo "  down      - Stop all services"
 	@echo "  clean     - Clean up data, logs, and Docker volumes"
 	@echo ""
@@ -45,15 +46,19 @@ $(ENV_FILES):
 
 setup: $(ENV_FILES)
 	@echo "Environment setup complete!"
+	@echo "Download ETL JARs with: make jars"
+
+jars:
+	./scripts/fetch-jars.sh
 
 # Docker operations
 build: .env.docker
 	@echo "Building Docker images..."
-	docker-compose build
+	docker compose build
 
 up: .env.docker
 	@echo "Starting all services..."
-	docker-compose up -d
+	docker compose up -d
 	@echo "Services started. Access points (credentials are local development defaults):"
 	@echo "  - Airflow UI: http://localhost:8080 (airflow/airflow)"
 	@echo "  - Spark Master UI: http://localhost:8081"
@@ -63,38 +68,38 @@ up: .env.docker
 
 down: .env.docker
 	@echo "Stopping all services..."
-	docker-compose down
+	docker compose down
 
 clean: .env.docker
 	@echo "Cleaning up data, logs, and Docker volumes..."
-	docker-compose down -v
+	docker compose down -v
 	docker system prune -f
 	rm -rf data/raw/* data/bronze/* data/silver/* data/gold/* lineage/*
 	@echo "Cleanup complete!"
 
 logs: .env.docker
 	@echo "Showing logs from all services..."
-	docker-compose logs -f
+	docker compose logs -f
 
 # Pipeline execution
 scrape: .env.docker
 	@echo "Running web scraper..."
-	docker-compose exec airflow-scheduler python -m src.scraper.scraper
+	docker compose exec airflow-scheduler python -m src.scraper.scraper
 
-etl: .env.docker
+etl: .env.docker jars
 	@echo "Running ETL pipeline..."
-	docker-compose exec airflow-scheduler python -m src.etl.bronze_silver_gold
+	docker compose exec airflow-scheduler python -m src.etl.bronze_silver_gold
 
 embed: .env.docker
 	@echo "Generating embeddings..."
-	docker-compose exec airflow-scheduler python -m src.embeddings.embedder
+	docker compose exec airflow-scheduler python -m src.embeddings.embedder
 
 serve:
 	@echo "Starting RAG API server..."
 	@echo "API will be available at http://localhost:8001"
 	@echo "API documentation at http://localhost:8001/docs"
 
-run_all: up
+run_all: up jars
 	@echo "Executing full pipeline..."
 	@sleep 30  # Wait for services to be ready
 	@echo "Step 1: Scraping data..."
@@ -150,11 +155,11 @@ test-dag:
 # Testing in Docker (alternative approach)
 test-docker: .env.docker
 	@echo "Running tests in Docker container..."
-	docker-compose exec airflow-scheduler python -m pytest tests/ -v
+	docker compose exec airflow-scheduler python -m pytest tests/ -v
 
 test-docker-coverage: .env.docker
 	@echo "Running tests with coverage in Docker..."
-	docker-compose exec airflow-scheduler python -m pytest tests/ -v --cov=src --cov-report=html --cov-report=term-missing
+	docker compose exec airflow-scheduler python -m pytest tests/ -v --cov=src --cov-report=html --cov-report=term-missing
 
 # Demo workflow
 demo: clean setup build up
@@ -189,7 +194,7 @@ lint:
 # Monitoring and debugging
 status: .env.docker
 	@echo "Service status:"
-	docker-compose ps
+	docker compose ps
 
 health:
 	@echo "Health check for all services:"

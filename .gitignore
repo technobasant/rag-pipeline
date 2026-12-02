@@ -121,4 +121,5 @@ docker-compose.override.yml
 config.local.yaml 
 # JAR files (large Spark/Hadoop dependencies)
 *.jar
-jars/
+jars/*
+!jars/.gitkeep

@@ -35,5 +35,11 @@ jobs:
         run: |
           cp .env.docker.example .env.docker
           cp .env.example .env
+          mkdir -p jars
+          test -f jars/.gitkeep
+          test -x scripts/fetch-jars.sh
+          grep -q aws-java-sdk-bundle-1.12.262.jar scripts/fetch-jars.sh
+          grep -q hadoop-aws-3.3.4.jar scripts/fetch-jars.sh
+          grep -q hadoop-common-3.3.4.jar scripts/fetch-jars.sh
           docker compose -f docker-compose.yaml config -q
           docker compose -f docker-compose.dev.yaml config -q

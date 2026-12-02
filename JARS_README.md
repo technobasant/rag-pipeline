@@ -1,39 +1,44 @@
 # JAR Files for Spark/Hadoop Integration
 
 ## Overview
-This project requires large JAR files for Spark and Hadoop integration, but these files are excluded from Git version control due to GitHub's 100 MB file size limit.
+This project requires large JAR files for Spark and Hadoop S3 integration. They are not committed to Git because of GitHub's 100 MB file size limit.
 
 ## Required JAR Files
-The following JAR files should be placed in the `jars/` directory for full ETL functionality:
+The following JAR files must exist in the `jars/` directory for ETL:
 
 - `aws-java-sdk-bundle-1.12.262.jar` (267.64 MB)
 - `hadoop-aws-3.3.4.jar`
 - `hadoop-common-3.3.4.jar`
 
-## Download Instructions
+## Download (recommended)
 
-### Option 1: Maven Central Repository
-Download the JAR files from Maven Central:
+From the repo root:
 
 ```bash
-# Create jars directory
+make jars
+```
+
+This runs `scripts/fetch-jars.sh`, which downloads any missing JARs from Maven Central and verifies they are present and non-empty. Run `make jars` before `make etl` or `make run_all`.
+
+Docker **does not** download these JARs automatically. `docker-compose.yaml` mounts the host `jars/` directory into Spark and Airflow; if the files are missing on the host, ETL will fail until you run `make jars`.
+
+## Manual download (Maven Central)
+
+```bash
 mkdir -p jars/
 
-# Download AWS Java SDK Bundle
-curl -o jars/aws-java-sdk-bundle-1.12.262.jar \
+curl -fL --retry 3 -o jars/aws-java-sdk-bundle-1.12.262.jar \
   https://repo1.maven.org/maven2/com/amazonaws/aws-java-sdk-bundle/1.12.262/aws-java-sdk-bundle-1.12.262.jar
 
-# Download Hadoop AWS
-curl -o jars/hadoop-aws-3.3.4.jar \
+curl -fL --retry 3 -o jars/hadoop-aws-3.3.4.jar \
   https://repo1.maven.org/maven2/org/apache/hadoop/hadoop-aws/3.3.4/hadoop-aws-3.3.4.jar
 
-# Download Hadoop Common
-curl -o jars/hadoop-common-3.3.4.jar \
+curl -fL --retry 3 -o jars/hadoop-common-3.3.4.jar \
   https://repo1.maven.org/maven2/org/apache/hadoop/hadoop-common/3.3.4/hadoop-common-3.3.4.jar
 ```
 
-### Option 2: Using Maven/Gradle
-If you have Maven installed, you can use the dependency plugin:
+### Using Maven
+If you have Maven installed:
 
 ```bash
 mvn dependency:copy -Dartifact=com.amazonaws:aws-java-sdk-bundle:1.12.262 -DoutputDirectory=jars/
@@ -41,39 +46,24 @@ mvn dependency:copy -Dartifact=org.apache.hadoop:hadoop-aws:3.3.4 -DoutputDirect
 mvn dependency:copy -Dartifact=org.apache.hadoop:hadoop-common:3.3.4 -DoutputDirectory=jars/
 ```
 
-## Why These Files Are Excluded
+## Why these files are excluded
 
-1. **GitHub File Size Limit**: GitHub has a 100 MB file size limit per file
-2. **Repository Size**: Large binary files significantly increase repository clone time
-3. **Version Control**: JAR files are build artifacts and don't need version history
-4. **Availability**: These files are publicly available from Maven Central
+1. **GitHub file size limit**: 100 MB per file
+2. **Repository size**: large binaries slow clones
+3. **Version control**: JARs are dependencies, not source
+4. **Availability**: published on Maven Central
 
-## Development Impact
+## Development impact
 
-- **Tests**: ETL tests are skipped when JAR files are not available
-- **Docker**: The Dockerfile handles missing JARs gracefully
-- **Local Development**: Download JARs only when working on ETL features
-- **CI/CD**: Build pipelines can download JARs as needed
+- **Tests**: ETL tests that start Spark need JARs or mocks; most unit tests skip Spark
+- **Docker**: containers use the host `jars/` mount — run `make jars` on the host first
+- **CI**: the fetch script is validated but the 267 MB bundle is not downloaded in CI
 
 ## Verification
 
-After downloading the JAR files, verify they're in place:
-
 ```bash
 ls -la jars/
-# Should show:
 # aws-java-sdk-bundle-1.12.262.jar
-# hadoop-aws-3.3.4.jar  
+# hadoop-aws-3.3.4.jar
 # hadoop-common-3.3.4.jar
 ```
-
-## Alternative: Docker-based Development
-
-For development without local JAR files, use the Docker environment:
-
-```bash
-# All dependencies are handled in the container
-docker-compose up -d
-```
-
-The Docker containers will handle Spark/Hadoop dependencies automatically.

@@ -22,16 +22,12 @@ An end-to-end, locally runnable scrape-to-RAG lakehouse. It scrapes a public doc
 ## 🚀 Quick Start
 
 ```bash
-# 1. Create the local env files (.env.docker, env.docker, .env) from the tracked *.example templates
 make setup
-
-# 2. Build the images and start all services
+make jars
 make up
-
-# 3. Run the full pipeline: scrape → Bronze/Silver/Gold ETL → embeddings into Chroma
 make run_all
 
-# 4. Ask the RAG API a question
+# Ask the RAG API a question
 curl "http://localhost:8001/ask?question=What%20is%20Python%3F"
 ```
 
@@ -43,7 +39,7 @@ curl "http://localhost:8001/ask?question=What%20is%20Python%3F"
 - Make
 - 4GB+ RAM available for containers
 - Internet connection for scraping
-- Spark/Hadoop S3 JARs in `jars/` for the ETL step (not committed because of their size; see [JARS_README.md](JARS_README.md))
+- Spark/Hadoop S3 JARs via `make jars` before ETL (not committed because of their size; details in [JARS_README.md](JARS_README.md))
 
 ## 🛠️ Development
 
@@ -113,7 +109,7 @@ The containers read `.env.docker`, which `make setup` creates from the tracked `
 make test
 
 # Test individual components
-docker-compose exec airflow-scheduler python -m pytest tests/test_scraper.py -v
+docker compose exec airflow-scheduler python -m pytest tests/test_scraper.py -v
 ```
 
 ## 📈 Monitoring
@@ -178,8 +174,8 @@ make down && make clean && make up
 make logs
 
 # Specific service logs
-docker-compose logs -f airflow-scheduler
-docker-compose logs -f rag-api
+docker compose logs -f airflow-scheduler
+docker compose logs -f rag-api
 ```
 
 ## 🚧 Implemented Nice-to-Have Features
