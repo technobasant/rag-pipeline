@@ -47,11 +47,10 @@ class DuckDBDeltaCatalog:
         self.database_path = database_path or ":memory:"
         self.conn = duckdb.connect(self.database_path)
         
-        # Configure DuckDB for S3/MinIO access
-        self._configure_s3_access()
-        
-        # Install and load required extensions
+        # httpfs first: the s3_* settings below belong to it, and setting
+        # them before it is loaded makes DuckDB try to download it.
         self._setup_extensions()
+        self._configure_s3_access()
         
         # Initialize catalog metadata
         self.catalog_metadata = {
@@ -82,26 +81,21 @@ class DuckDBDeltaCatalog:
             raise
     
     def _setup_extensions(self):
-        """Install and load required DuckDB extensions."""
+        """Load httpfs, which every s3:// read needs.
+
+        INSTALL is a no-op when the extension is already present (the Airflow
+        image installs it at build time). A failure raises: without httpfs no
+        Silver or Gold read can work, and a warning here only moved the error
+        to the first query.
+        """
         try:
-            # Install required extensions
-            extensions = ['httpfs', 'parquet']
-            
-            for ext in extensions:
-                try:
-                    self.conn.execute(f"INSTALL {ext};")
-                    self.conn.execute(f"LOAD {ext};")
-                    self.logger.debug("Loaded DuckDB extension", extension=ext)
-                except Exception as e:
-                    self.logger.warning("Failed to load extension", 
-                                      extension=ext, error=str(e))
-            
-            self.logger.info("Setup DuckDB extensions")
-            
+            self.conn.execute("INSTALL httpfs;")
+            self.conn.execute("LOAD httpfs;")
         except Exception as e:
-            self.logger.error("Failed to setup extensions", error=str(e))
+            self.logger.error("Failed to load DuckDB httpfs extension", error=str(e))
             raise
-    
+        self.logger.info("Loaded DuckDB httpfs extension")
+
     def register_delta_table(self, 
                            table_name: str, 
                            delta_path: str, 

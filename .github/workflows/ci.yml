@@ -107,3 +107,19 @@ jobs:
         run: >
           "$RUNNER_TEMP/airflow-venv/bin/python" -m pytest
           tests/test_dag_import.py -q -o addopts="" -rs
+
+  # The Airflow image installs DuckDB's httpfs at build time; the ETL and
+  # embedding tasks read MinIO through it. Load it with networking off, so an
+  # image that would download it at run time (and fail where that URL is gone,
+  # as DuckDB 0.9.2's arm64 build did) fails here instead.
+  airflow-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: build the Airflow image
+        run: docker build -f Dockerfile.airflow -t rag-airflow:ci .
+      - name: httpfs loads with no network
+        run: >
+          docker run --rm --network none --entrypoint python rag-airflow:ci -c
+          "import duckdb; c = duckdb.connect(); c.execute('LOAD httpfs'); print('duckdb', duckdb.__version__, 'httpfs loaded offline')"
