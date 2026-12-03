@@ -1,5 +1,7 @@
-version: '3.8'
-
+# Published ports bind to 127.0.0.1: every service here runs with local
+# development credentials. RAG_BIND=0.0.0.0 publishes them on all interfaces.
+# Each host port can move with <NAME>_HOST_PORT (AIRFLOW_HOST_PORT,
+# OLLAMA_HOST_PORT, MINIO_API_HOST_PORT, ...); the container ports stay fixed.
 services:
   # MinIO - S3-compatible object storage. MinIO no longer publishes images
   # (Docker Hub minio/minio and minio/mc 404), so both are built from the pinned
@@ -15,8 +17,8 @@ services:
     image: rag-pipeline-minio:RELEASE.2025-09-07T16-13-09Z
     container_name: minio
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "${RAG_BIND:-127.0.0.1}:${MINIO_API_HOST_PORT:-9000}:9000"
+      - "${RAG_BIND:-127.0.0.1}:${MINIO_CONSOLE_HOST_PORT:-9001}:9001"
     env_file:
       - .env.docker
     command: server /data --console-address ":9001"
@@ -87,8 +89,8 @@ services:
       - --host
       - spark-master
     ports:
-      - "8081:8080"  # Spark Master Web UI
-      - "7077:7077"  # Spark Master port
+      - "${RAG_BIND:-127.0.0.1}:${SPARK_UI_HOST_PORT:-8081}:8080"  # Spark Master Web UI
+      - "${RAG_BIND:-127.0.0.1}:${SPARK_MASTER_HOST_PORT:-7077}:7077"  # Spark Master port
     volumes:
       - ./src:/opt/spark/src
       - ./data:/opt/spark/data
@@ -116,6 +118,13 @@ services:
       - ./src:/opt/spark/src
       - ./data:/opt/spark/data
       - ./jars:/opt/spark/extra-jars
+    # The worker web UI (8081 inside the container) answers once the worker has
+    # started; it is not published on the host, where 8081 is the master UI.
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8081"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
 
   # Airflow webserver
   airflow-webserver:
@@ -138,7 +147,7 @@ services:
       - ./sample_config:/opt/airflow/sample_config
       - ./jars:/opt/airflow/jars
     ports:
-      - "8080:8080"
+      - "${RAG_BIND:-127.0.0.1}:${AIRFLOW_HOST_PORT:-8080}:8080"
     command: webserver
     healthcheck:
       test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
@@ -204,7 +213,7 @@ services:
     image: chromadb/chroma:latest
     container_name: chromadb
     ports:
-      - "8000:8000"
+      - "${RAG_BIND:-127.0.0.1}:${CHROMA_HOST_PORT:-8000}:8000"
     volumes:
       - chroma_data:/chroma/chroma-data
     environment:
@@ -234,7 +243,7 @@ services:
     image: ollama/ollama:0.40.19
     container_name: ollama
     ports:
-      - "11434:11434"
+      - "${RAG_BIND:-127.0.0.1}:${OLLAMA_HOST_PORT:-11434}:11434"
     environment:
       OLLAMA_HOST: 0.0.0.0
     entrypoint: ["/bin/sh", "/ollama-entrypoint.sh"]
@@ -259,7 +268,7 @@ services:
       - minio
       - chromadb
     ports:
-      - "8001:8001"
+      - "${RAG_BIND:-127.0.0.1}:${API_HOST_PORT:-8001}:8001"
     env_file:
       - .env.docker
     
@@ -268,6 +277,14 @@ services:
       - ./data:/app/data
       - ./lineage:/app/lineage
     command: uvicorn src.api.main:app --host 0.0.0.0 --port 8001 --reload
+    # /health answers 200 with per-dependency status, so this is liveness of the
+    # API process; Ollama and Chroma have their own healthchecks.
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
     networks: [backend]
 
   # Prometheus metrics collection
@@ -275,7 +292,7 @@ services:
     image: prom/prometheus:latest
     container_name: prometheus
     ports:
-      - "9090:9090"
+      - "${RAG_BIND:-127.0.0.1}:${PROMETHEUS_HOST_PORT:-9090}:9090"
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus_data:/prometheus
@@ -300,7 +317,7 @@ services:
     image: grafana/grafana:latest
     container_name: grafana
     ports:
-      - "3000:3000"
+      - "${RAG_BIND:-127.0.0.1}:${GRAFANA_HOST_PORT:-3000}:3000"
     environment:
       GF_SECURITY_ADMIN_USER: admin
       GF_SECURITY_ADMIN_PASSWORD: admin
@@ -324,7 +341,7 @@ services:
     image: postgres:14
     container_name: marquez-db
     ports:
-      - "5433:5432"
+      - "${RAG_BIND:-127.0.0.1}:${MARQUEZ_DB_HOST_PORT:-5433}:5432"
     environment:
       - POSTGRES_USER=postgres
       - POSTGRES_PASSWORD=password
@@ -358,8 +375,8 @@ services:
       - POSTGRES_PASSWORD=marquez
       - SEARCH_ENABLED=true
     ports:
-      - "5001:5001"
-      - "5002:5002"
+      - "${RAG_BIND:-127.0.0.1}:${MARQUEZ_HOST_PORT:-5001}:5001"
+      - "${RAG_BIND:-127.0.0.1}:${MARQUEZ_ADMIN_HOST_PORT:-5002}:5002"
     volumes:
       - ./marquez-scripts:/opt/marquez
     depends_on:
@@ -381,7 +398,7 @@ services:
       - MARQUEZ_PORT=5001
       - WEB_PORT=3000
     ports:
-      - "3001:3000"
+      - "${RAG_BIND:-127.0.0.1}:${MARQUEZ_WEB_HOST_PORT:-3001}:3000"
     depends_on:
       - marquez
     # The marquez-web image has wget but no curl.

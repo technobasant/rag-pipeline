@@ -43,3 +43,12 @@ jobs:
           grep -q hadoop-common-3.3.4.jar scripts/fetch-jars.sh
           docker compose -f docker-compose.yaml config -q
           docker compose -f docker-compose.dev.yaml config -q
+
+      - name: every published port binds to localhost
+        run: |
+          docker compose -f docker-compose.yaml config --format json | python3 -c '
+          import json, sys
+          bad = [(name, p) for name, svc in json.load(sys.stdin)["services"].items()
+                 for p in svc.get("ports", []) if p.get("host_ip") != "127.0.0.1"]
+          print("\n".join(f"{n}: {p}" for n, p in bad) or "all published ports bind to 127.0.0.1")
+          sys.exit(1 if bad else 0)'

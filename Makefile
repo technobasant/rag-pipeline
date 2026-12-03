@@ -84,10 +84,11 @@ down: .env.docker
 	@echo "Stopping all services..."
 	docker compose down
 
+# Removes this project's containers, networks and volumes only. It does not
+# prune Docker system-wide: other projects' stopped containers and images stay.
 clean: .env.docker
-	@echo "Cleaning up data, logs, and Docker volumes..."
-	docker compose down -v
-	docker system prune -f
+	@echo "Cleaning up data, logs, and this project's Docker volumes..."
+	docker compose down -v --remove-orphans
 	rm -rf data/raw/* data/bronze/* data/silver/* data/gold/* lineage/*
 	@echo "Cleanup complete!"
 
@@ -176,18 +177,29 @@ test-docker-coverage: .env.docker
 	@echo "Running tests with coverage in Docker..."
 	docker compose exec airflow-scheduler python -m pytest tests/ -v --cov=src --cov-report=html --cov-report=term-missing
 
-# Demo workflow
+# Demo workflow: a clean start, then the pipeline as an Airflow DAG run.
+# Waits on healthchecks (not a fixed sleep), unpauses the DAG (DAGs start
+# paused) and fails loudly if either API call is refused.
+AIRFLOW_HOST_PORT ?= 8080
+export AIRFLOW_HOST_PORT
+AIRFLOW_API := http://localhost:$(AIRFLOW_HOST_PORT)/api/v1
+AIRFLOW_AUTH := airflow:airflow
+DEMO_DAG := scrape_etl_embed_dag
+
 demo: clean setup jars build up
 	@echo "Starting demo workflow..."
-	@sleep 45  # Wait for all services to initialize
-	@echo "Triggering Airflow DAG..."
-	@curl -X POST "http://localhost:8080/api/v1/dags/scrape_etl_embed_dag/dagRuns" \
-		-H "Content-Type: application/json" \
-		-u admin:admin \
+	@./scripts/wait-ready.sh
+	@echo "Unpausing $(DEMO_DAG)..."
+	@curl -fsS -o /dev/null -X PATCH "$(AIRFLOW_API)/dags/$(DEMO_DAG)" \
+		-H "Content-Type: application/json" -u $(AIRFLOW_AUTH) \
+		-d '{"is_paused": false}'
+	@echo "Triggering $(DEMO_DAG)..."
+	@curl -fsS -X POST "$(AIRFLOW_API)/dags/$(DEMO_DAG)/dagRuns" \
+		-H "Content-Type: application/json" -u $(AIRFLOW_AUTH) \
 		-d '{"dag_run_id": "demo_run_$(shell date +%s)"}'
 	@echo ""
 	@echo "Demo started! Monitor progress at:"
-	@echo "  - Airflow UI: http://localhost:8080"
+	@echo "  - Airflow UI: http://localhost:$(AIRFLOW_HOST_PORT)"
 	@echo "  - MinIO Console: http://localhost:9001"
 	@echo ""
 	@echo "Once DAG completes, test RAG API:"
@@ -215,7 +227,7 @@ health:
 	@echo "Health check for all services:"
 	@curl -s http://localhost:8080/health || echo "Airflow: DOWN"
 	@curl -s http://localhost:8001/health || echo "RAG API: DOWN"
-	@curl -s http://localhost:8000/api/v1/heartbeat || echo "Chroma: DOWN"
+	@curl -s http://localhost:8000/api/v2/heartbeat || echo "Chroma: DOWN"
 	@curl -s http://localhost:9000/minio/health/live || echo "MinIO: DOWN"
 
 # Data inspection

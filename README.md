@@ -33,7 +33,14 @@ curl "http://localhost:8001/ask?question=What%20is%20Python%3F"
 
 MinIO no longer publishes container images, so the first `make up` builds the pinned MinIO server and `mc` releases from their upstream git tags with [`docker/minio/Dockerfile`](docker/minio/Dockerfile). That compiles two Go programs (a few minutes, needs access to github.com and the Go module proxy); later runs reuse the images.
 
-`make run_all` first waits (up to 15 minutes) until every service with a healthcheck is healthy and Ollama has pulled its two models (about 570 MB on the first run), then runs the scrape, ETL and embedding steps directly in the Airflow scheduler container. To run the same steps as an Airflow DAG instead, open the Airflow UI, unpause `scrape_etl_embed_dag` (DAGs start paused) and trigger it.
+`make run_all` first waits (up to 15 minutes) until every service with a healthcheck is healthy and Ollama has pulled its two models (about 570 MB on the first run), then runs the scrape, ETL and embedding steps directly in the Airflow scheduler container. To run the same steps as an Airflow DAG instead, open the Airflow UI, unpause `scrape_etl_embed_dag` (DAGs start paused) and trigger it. `make demo` does that for you: it starts from a clean stack, waits on the same healthchecks, then unpauses and triggers the DAG through the Airflow REST API.
+
+Every published port binds to 127.0.0.1, because the services run with local development credentials (`RAG_BIND=0.0.0.0` publishes them on all interfaces). If a host port is already taken, move it for the whole session; the container side stays the same:
+
+```bash
+export AIRFLOW_HOST_PORT=18080   # and OLLAMA_HOST_PORT, MINIO_API_HOST_PORT, API_HOST_PORT, ...
+make up
+```
 
 ## 📋 Prerequisites
 
@@ -53,9 +60,9 @@ make setup         # Initialize environment
 make build         # Build Docker images
 make up            # Start all services
 make down          # Stop services
-make clean         # Clean up data and volumes
+make clean         # Remove this project's containers, volumes and local data (no system-wide prune)
 make test          # Run test suite
-make demo          # Quick demo workflow
+make demo          # clean + up, wait for healthchecks, then unpause and trigger scrape_etl_embed_dag
 ```
 
 ### Service Endpoints
