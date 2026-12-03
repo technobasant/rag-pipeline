@@ -216,3 +216,30 @@ def test_header_regex_removes_only_the_scraper_header(etl):
     # A title that spans two lines is still removed whole.
     two_line_title = "URL: https://x/y\nTitle: T\nsecond title line\nTimestamp: t\n\nbody"
     assert re.sub(etl.SCRAPER_HEADER_REGEX, "", two_line_title) == "body"
+
+
+def test_session_reads_minio_over_s3a_with_the_jars_and_env_credentials(etl, monkeypatch):
+    """The session the DAG builds: S3A against MinIO, path-style, no TLS, credentials from the env."""
+    from unittest.mock import MagicMock, patch
+
+    monkeypatch.setenv("MINIO_ENDPOINT", "minio:9000")
+    monkeypatch.setenv("MINIO_ACCESS_KEY", "user-from-env")
+    monkeypatch.setenv("MINIO_SECRET_KEY", "secret-from-env")
+    builder = MagicMock()
+    builder.appName.return_value = builder
+    builder.config.return_value = builder
+    with patch.object(etl, "resolve_spark_jars", return_value="/jars/a.jar,/jars/b.jar"), \
+         patch.object(etl, "SparkSession") as session:
+        session.builder = builder
+        etl.get_spark_session()
+
+    builder.appName.assert_called_once_with("ETL-Pipeline")
+    conf = {c.args[0]: c.args[1] for c in builder.config.call_args_list}
+    assert conf["spark.jars"] == "/jars/a.jar,/jars/b.jar"
+    assert conf["spark.hadoop.fs.s3a.endpoint"] == "minio:9000"
+    assert conf["spark.hadoop.fs.s3a.access.key"] == "user-from-env"
+    assert conf["spark.hadoop.fs.s3a.secret.key"] == "secret-from-env"
+    assert conf["spark.hadoop.fs.s3a.path.style.access"] == "true"
+    assert conf["spark.hadoop.fs.s3a.impl"] == "org.apache.hadoop.fs.s3a.S3AFileSystem"
+    assert conf["spark.hadoop.fs.s3a.connection.ssl.enabled"] == "false"
+    builder.getOrCreate.assert_called_once()

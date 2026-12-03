@@ -31,6 +31,11 @@ jobs:
           --with minio
           python -m pytest tests -q -o addopts=""
 
+      # wait-ready.sh decides whether `make demo` reports a ready stack; its
+      # tests use a fake `docker` on PATH, so no containers are started.
+      - name: wait-ready script
+        run: bash scripts/test-wait-ready.sh
+
       - name: compose files are valid
         run: |
           cp .env.docker.example .env.docker

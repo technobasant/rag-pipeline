@@ -19,7 +19,7 @@ help:
 	@echo "Data-Scrape-to-RAG Lakehouse - Development Commands"
 	@echo ""
 	@echo "Setup Commands:"
-	@echo "  setup     - Create local env files (.env.docker, env.docker, .env) from their .example templates"
+	@echo "  setup     - Create local env files (.env.docker, .env) from their .example templates"
 	@echo "  jars      - Download Spark/Hadoop S3 JARs into jars/ (required before ETL)"
 	@echo "  build     - Build all Docker images"
 	@echo "  up        - Start all services with docker compose"
@@ -52,7 +52,7 @@ help:
 # Setup and initialization
 # Local env files are git-ignored. Each one is created from its tracked
 # <name>.example template when missing; existing files are never overwritten.
-ENV_FILES := .env.docker env.docker .env
+ENV_FILES := .env.docker .env
 
 $(ENV_FILES):
 	@cp $@.example $@
