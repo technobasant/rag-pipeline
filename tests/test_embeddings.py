@@ -119,20 +119,23 @@ class TestEmbeddingGenerator:
     @patch('src.embeddings.embedder.get_embedding')
     def test_embed_texts_error_handling(self, mock_get_embedding):
         """Test embedding error handling."""
-        mock_get_embedding.side_effect = [
-            [0.1, 0.2, 0.3],  # First succeeds
-            Exception("Embedding failed"),  # Second fails
-            [0.4, 0.5, 0.6]   # Third succeeds
-        ]
-        
+        # A text that keeps failing is retried (3 tries), then reported as None.
+        def per_text(text, model=None):
+            if text == "Text 2":
+                raise Exception("Embedding failed")
+            return [0.1, 0.2, 0.3] if text == "Text 1" else [0.4, 0.5, 0.6]
+
+        mock_get_embedding.side_effect = per_text
+
         generator = EmbeddingGenerator()
         texts = ["Text 1", "Text 2", "Text 3"]
         embeddings = generator.embed_texts(texts)
-        
+
         assert len(embeddings) == 3
         assert embeddings[0] == [0.1, 0.2, 0.3]
         assert embeddings[1] is None  # Failed embedding
         assert embeddings[2] == [0.4, 0.5, 0.6]
+        assert mock_get_embedding.call_count == 1 + 3 + 1
     
     def test_embed_texts_empty(self):
         """Test embedding empty text list."""
@@ -403,18 +406,20 @@ class TestEmbeddingPipeline:
         
         with patch.object(pipeline, 'load_gold_data') as mock_load, \
              patch.object(pipeline.embedding_generator, 'embed_texts') as mock_embed, \
-             patch.object(pipeline.vector_store, 'add_documents') as mock_add, \
+             patch.object(pipeline.vector_store, 'replace_page') as mock_replace, \
              patch.object(pipeline.vector_store, 'get_collection_info') as mock_info:
-            
+
             mock_load.return_value = sample_df
-            mock_embed.return_value = [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]]
+            mock_embed.return_value = [[0.1, 0.2, 0.3]]
             mock_info.return_value = {"count": 2}
-            
+
             result = pipeline.process_embeddings()
-            
+
             assert result["status"] == "success"
-            assert result["embeddings_generated"] > 0
-            mock_add.assert_called_once()
+            assert result["embeddings_generated"] == 2
+            assert result["failed_chunks"] == 0
+            # One replace per page, not one bulk add of everything.
+            assert mock_replace.call_count == 2
     
     @patch('src.embeddings.embedder.LineageContext')
     def test_process_embeddings_no_data(self, mock_lineage_context):
@@ -435,8 +440,8 @@ class TestEmbeddingPipeline:
             assert result["embeddings_generated"] == 0
     
     @patch('src.embeddings.embedder.LineageContext')
-    def test_process_embeddings_duplicate_error(self, mock_lineage_context):
-        """Test handling duplicate ID errors."""
+    def test_process_embeddings_chroma_error_propagates(self, mock_lineage_context):
+        """A Chroma write error fails the run: the old swallow-duplicates path is gone."""
         pipeline = EmbeddingPipeline()
         
         # Mock lineage context
@@ -453,19 +458,16 @@ class TestEmbeddingPipeline:
         
         with patch.object(pipeline, 'load_gold_data') as mock_load, \
              patch.object(pipeline.embedding_generator, 'embed_texts') as mock_embed, \
-             patch.object(pipeline.vector_store, 'add_documents') as mock_add, \
+             patch.object(pipeline.vector_store, 'replace_page') as mock_replace, \
              patch.object(pipeline.vector_store, 'get_collection_info') as mock_info:
-            
+
             mock_load.return_value = sample_df
             mock_embed.return_value = [[0.1, 0.2, 0.3]]
-            mock_add.side_effect = Exception("DuplicateIDError")  # Simulate duplicate error
+            mock_replace.side_effect = Exception("DuplicateIDError")
             mock_info.return_value = {"count": 1}
-            
-            # Should handle error gracefully and continue
-            result = pipeline.process_embeddings()
-            
-            # Should still return success status despite duplicate error
-            assert "status" in result
+
+            with pytest.raises(Exception, match="DuplicateIDError"):
+                pipeline.process_embeddings()
     
     def test_query_embeddings(self):
         """Test querying embeddings."""
@@ -572,8 +574,9 @@ class TestEmbeddingUtilities:
             
             texts = ["Text 1"]
             embeddings = embed_texts(texts)
-            
+
             assert embeddings == [None]
+            assert mock_get_embedding.call_count == 3  # three tries, then None
 
 
 class TestMainFunction:

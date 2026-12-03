@@ -29,6 +29,7 @@ services:
       interval: 30s
       timeout: 20s
       retries: 3
+    restart: unless-stopped
     networks: [backend]
 
   # Create MinIO buckets
@@ -40,22 +41,28 @@ services:
         MC_RELEASE: RELEASE.2025-08-13T08-35-41Z
     image: rag-pipeline-mc:RELEASE.2025-08-13T08-35-41Z
     depends_on:
-      - minio
-    # Must share minio's network to resolve it. Fails (non-zero exit) if MinIO
-    # cannot be reached within 60 s or if the bucket cannot be created, and the
-    # bucket stays private. `mc mb` on an unknown alias would create a local
-    # directory and still exit 0, hence the explicit alias check under `set -e`.
-    entrypoint: >
-      /bin/sh -c "
-      set -e;
-      i=0;
-      until /usr/bin/mc alias set myminio http://minio:9000 minioadmin minioadmin; do
-      i=$$((i+1));
-      if [ $$i -ge 30 ]; then echo 'minio-setup: MinIO not reachable after 60 s' >&2; exit 1; fi;
-      sleep 2;
-      done;
-      /usr/bin/mc mb --ignore-existing myminio/datalake;
-      "
+      minio:
+        condition: service_healthy
+    # The credentials are MinIO's root pair from .env.docker (MINIO_ROOT_USER and
+    # MINIO_ROOT_PASSWORD), the same values the server starts with. `$$` defers
+    # the expansion to the container's shell, where env_file has set them.
+    env_file:
+      - .env.docker
+    # Fails (non-zero exit) if MinIO cannot be reached within 60 s or if the
+    # bucket cannot be created, and the bucket stays private. `mc mb` on an
+    # unknown alias would create a local directory and still exit 0, hence the
+    # explicit alias check under `set -e`.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        i=0
+        until /usr/bin/mc alias set myminio http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"; do
+          i=$$((i+1))
+          if [ $$i -ge 30 ]; then echo 'minio-setup: MinIO not reachable after 60 s' >&2; exit 1; fi
+          sleep 2
+        done
+        /usr/bin/mc mb --ignore-existing myminio/datalake
     restart: "no"
     networks: [backend]
 
@@ -73,9 +80,13 @@ services:
       test: ["CMD-SHELL", "pg_isready -U airflow"]
       interval: 5s
       retries: 5
+    restart: unless-stopped
     networks: [backend]
 
   # Spark Master
+  # Opt-in: `docker compose --profile spark-cluster up -d`. The ETL's SparkSession
+  # runs in local mode inside the Airflow containers and does not connect to this
+  # cluster, so the default stack does not start it.
   # The official Apache image runs as uid 185 (spark) and has no SPARK_MODE
   # switch, so master and worker are started explicitly. The S3 JARs mount to
   # /opt/spark/extra-jars: /opt/spark/jars holds Spark's own JARs and must not
@@ -83,6 +94,7 @@ services:
   spark-master:
     image: apache/spark:3.5.5-scala2.12-java17-python3-ubuntu
     container_name: spark-master
+    profiles: ["spark-cluster"]
     command:
       - /opt/spark/bin/spark-class
       - org.apache.spark.deploy.master.Master
@@ -100,13 +112,16 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
+    restart: unless-stopped
 
   # Spark Worker
   spark-worker:
     image: apache/spark:3.5.5-scala2.12-java17-python3-ubuntu
     container_name: spark-worker
+    profiles: ["spark-cluster"]
     depends_on:
-      - spark-master
+      spark-master:
+        condition: service_healthy
     command:
       - /opt/spark/bin/spark-class
       - org.apache.spark.deploy.worker.Worker
@@ -125,6 +140,7 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
+    restart: unless-stopped
 
   # Airflow webserver
   airflow-webserver:
@@ -133,11 +149,12 @@ services:
       dockerfile: Dockerfile.airflow
     container_name: airflow-webserver
     depends_on:
-      - postgres
-      - spark-master
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
     env_file:
       - .env.docker
-   
     volumes:
       - ./airflow/dags:/opt/airflow/dags
       - ./src:/opt/airflow/src
@@ -154,6 +171,7 @@ services:
       interval: 30s
       timeout: 10s
       retries: 5
+    restart: unless-stopped
     networks: [backend]
 
   # Airflow scheduler
@@ -163,11 +181,12 @@ services:
       dockerfile: Dockerfile.airflow
     container_name: airflow-scheduler
     depends_on:
-      - postgres
-      - spark-master
+      postgres:
+        condition: service_healthy
+      airflow-init:
+        condition: service_completed_successfully
     env_file:
       - .env.docker
-    
     volumes:
       - ./airflow/dags:/opt/airflow/dags
       - ./src:/opt/airflow/src
@@ -182,6 +201,7 @@ services:
       interval: 30s
       timeout: 10s
       retries: 5
+    restart: unless-stopped
     networks: [backend]
 
   # Airflow init (run once to setup database)
@@ -191,10 +211,10 @@ services:
       dockerfile: Dockerfile.airflow
     container_name: airflow-init
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
     env_file:
       - .env.docker
-    
     volumes:
       - ./airflow/dags:/opt/airflow/dags
       - ./src:/opt/airflow/src
@@ -204,24 +224,30 @@ services:
       - ./sample_config:/opt/airflow/sample_config
       - ./jars:/opt/airflow/jars
     entrypoint: ["/bin/bash", "-c"]
-    command: ["airflow db upgrade && airflow users create --username airflow --password airflow --firstname Airflow --lastname Admin --role Admin --email airflow@airflow.com"]
+    # Runs on every `up` (the webserver and scheduler wait for it to exit 0), so
+    # it must pass on a database that already has the user: `users create` is
+    # allowed to fail only when the user is already listed.
+    command:
+      - |
+        airflow db upgrade &&
+        { airflow users create --username airflow --password airflow --firstname Airflow --lastname Admin --role Admin --email airflow@airflow.com ||
+          airflow users list | grep -qw airflow; }
     restart: "no"
     networks: [backend]
 
   # Chroma vector database
   chromadb:
-    image: chromadb/chroma:latest
+    # Pinned to the server the `chromadb` client in requirements.txt and
+    # airflow/requirements.txt is pinned to. The image runs
+    # `chroma run /config.yaml` with `persist_path: "/data"`, so the volume goes
+    # there; Chroma 1.x ignores IS_PERSISTENT, CHROMA_DB_IMPL, PERSIST_DIRECTORY
+    # and CHROMA_SERVER_*, and listens on 0.0.0.0:8000 by default.
+    image: chromadb/chroma:1.5.9
     container_name: chromadb
     ports:
       - "${RAG_BIND:-127.0.0.1}:${CHROMA_HOST_PORT:-8000}:8000"
     volumes:
-      - chroma_data:/chroma/chroma-data
-    environment:
-      - CHROMA_SERVER_HOST=0.0.0.0
-      - CHROMA_SERVER_HTTP_PORT=8000
-      - IS_PERSISTENT=TRUE
-      - CHROMA_DB_IMPL=duckdb
-      - PERSIST_DIRECTORY=/chroma/chroma-data
+      - chroma_data:/data
     # The Chroma image has no curl, wget or python, only bash. Probe the
     # heartbeat over bash's /dev/tcp. The v1 API answers 410 Gone in Chroma 1.x,
     # so this uses /api/v2/heartbeat.
@@ -234,6 +260,7 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
+    restart: unless-stopped
     networks: [backend]
 
   # Ollama LLM server
@@ -256,7 +283,7 @@ services:
       timeout: 10s
       retries: 5
     networks: [backend]
-    restart: "always"
+    restart: unless-stopped
 
   # FastAPI RAG service
   api:
@@ -265,18 +292,22 @@ services:
       dockerfile: Dockerfile.api
     container_name: api
     depends_on:
-      - minio
-      - chromadb
+      minio:
+        condition: service_healthy
+      chromadb:
+        condition: service_healthy
     ports:
       - "${RAG_BIND:-127.0.0.1}:${API_HOST_PORT:-8001}:8001"
     env_file:
       - .env.docker
-    
     volumes:
       - ./src:/app/src
       - ./data:/app/data
       - ./lineage:/app/lineage
-    command: uvicorn src.api.main:app --host 0.0.0.0 --port 8001 --reload
+    # No --reload: it watches the bind-mounted ./src and restarts the server on
+    # any edit, which drops in-flight requests and is not what a stack under
+    # `make up` should do.
+    command: uvicorn src.api.main:app --host 0.0.0.0 --port 8001
     # /health answers 200 with per-dependency status, so this is liveness of the
     # API process; Ollama and Chroma have their own healthchecks.
     healthcheck:
@@ -285,11 +316,12 @@ services:
       timeout: 10s
       retries: 5
       start_period: 30s
+    restart: unless-stopped
     networks: [backend]
 
   # Prometheus metrics collection
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.16.0
     container_name: prometheus
     ports:
       - "${RAG_BIND:-127.0.0.1}:${PROMETHEUS_HOST_PORT:-9090}:9090"
@@ -310,11 +342,12 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
+    restart: unless-stopped
     networks: [backend]
 
   # Grafana dashboards
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:13.3.2
     container_name: grafana
     ports:
       - "${RAG_BIND:-127.0.0.1}:${GRAFANA_HOST_PORT:-3000}:3000"
@@ -334,8 +367,9 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
+    restart: unless-stopped
     networks: [backend]
-  
+
   # Marquez Database
   marquez-db:
     image: postgres:14
@@ -357,11 +391,12 @@ services:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 5s
       retries: 5
+    restart: unless-stopped
     networks: [backend]
 
   # Marquez Metadata Service
   marquez:
-    image: "marquezproject/marquez:latest"
+    image: marquezproject/marquez:0.51.1
     container_name: marquez
     env_file:
       - .env.docker
@@ -380,18 +415,20 @@ services:
     volumes:
       - ./marquez-scripts:/opt/marquez
     depends_on:
-      - marquez-db
+      marquez-db:
+        condition: service_healthy
     entrypoint: ["/opt/marquez/wait-for-it.sh", "marquez-db:5432", "--", "./entrypoint.sh"]
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:5001/api/v1/namespaces"]
       interval: 30s
       timeout: 10s
       retries: 5
+    restart: unless-stopped
     networks: [backend]
 
   # Marquez Web UI
   marquez-web:
-    image: "marquezproject/marquez-web:latest"
+    image: marquezproject/marquez-web:0.51.1
     container_name: marquez-web
     environment:
       - MARQUEZ_HOST=marquez
@@ -400,13 +437,15 @@ services:
     ports:
       - "${RAG_BIND:-127.0.0.1}:${MARQUEZ_WEB_HOST_PORT:-3001}:3000"
     depends_on:
-      - marquez
+      marquez:
+        condition: service_healthy
     # The marquez-web image has wget but no curl.
     healthcheck:
       test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3000"]
       interval: 30s
       timeout: 10s
       retries: 5
+    restart: unless-stopped
     networks: [backend]
 
 volumes:

@@ -7,6 +7,7 @@ using LiteLLM, supporting Ollama, OpenAI, and other providers.
 
 import os
 import logging
+from functools import lru_cache
 from typing import List, Optional, Dict, Any, Union
 import structlog
 
@@ -44,8 +45,38 @@ LITELLM_EMBED_MODEL = os.getenv("LITELLM_EMBED_MODEL", "mahonzhan/all-MiniLM-L6-
 LITELLM_API_KEY = os.getenv("LITELLM_API_KEY")
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 
+# Seconds before a call to the model server (LiteLLM or Ollama) is abandoned.
+# Without it one hung request blocks a pipeline task or an API worker forever.
+LLM_TIMEOUT_S = float(os.getenv("LLM_TIMEOUT_S", "120"))
+
 # Global model cache
 _embedding_model_cache = {}
+
+
+def _ollama_host() -> Optional[str]:
+    """Ollama address, from OLLAMA_HOST and OLLAMA_PORT (the project's .env files set both).
+
+    OLLAMA_HOST is a bare host name here ("ollama"), with the port in OLLAMA_PORT.
+    A value that already carries a scheme or a port ("http://ollama:11434") is
+    used as it is. None lets the package fall back to http://127.0.0.1:11434.
+    """
+    host = os.getenv("OLLAMA_HOST")
+    if not host:
+        return None
+    if "://" in host or ":" in host:
+        return host
+    port = os.getenv("OLLAMA_PORT")
+    return f"http://{host}:{port}" if port else host
+
+
+@lru_cache(maxsize=None)
+def _cached_ollama_client(host: Optional[str], timeout: float):
+    return ollama.Client(host=host, timeout=timeout)
+
+
+def _ollama_client():
+    """Ollama client with a request timeout; one is reused per host and timeout."""
+    return _cached_ollama_client(_ollama_host(), LLM_TIMEOUT_S)
 
 
 def get_embedding(
@@ -83,6 +114,7 @@ def get_embedding(
             if LITELLM_API_BASE:
                 litellm.api_base = LITELLM_API_BASE
             
+            kwargs.setdefault("timeout", LLM_TIMEOUT_S)
             response = litellm.embedding(
                 model=model,
                 input=[text],
@@ -120,7 +152,7 @@ def get_embedding(
 
             logger.debug("Using Ollama for embeddings", model=ollama_model)
             
-            response = ollama.embed(
+            response = _ollama_client().embed(
                 model=ollama_model,
                 input=text
             )
@@ -206,6 +238,7 @@ def get_completion(
             if LITELLM_API_BASE:
                 litellm.api_base = LITELLM_API_BASE
             
+            kwargs.setdefault("timeout", LLM_TIMEOUT_S)
             response = litellm.completion(
                 model=model,
                 messages=messages,
@@ -238,7 +271,7 @@ def get_completion(
             logger.debug("Using Ollama for completion", model=model, stream=stream)
             
             # Use the chat API for better conversation handling
-            response = ollama.chat(
+            response = _ollama_client().chat(
                 model=model,
                 messages=messages,
                 stream=stream
@@ -291,7 +324,7 @@ def health_check() -> Dict[str, Any]:
     # Test Ollama
     if OLLAMA_AVAILABLE:
         try:
-            ollama.list()  # Simple health check
+            _ollama_client().list()  # Simple health check
             health["ollama"]["status"] = "healthy"
         except Exception as e:
             health["ollama"]["status"] = f"unhealthy: {str(e)}"
@@ -383,7 +416,7 @@ async def async_chat(
         try:
             logger.debug("Using Ollama AsyncClient for chat", model=model, stream=stream)
             
-            client = AsyncClient()
+            client = AsyncClient(host=_ollama_host(), timeout=LLM_TIMEOUT_S)
             response = await client.chat(
                 model=model,
                 messages=messages,

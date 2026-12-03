@@ -42,13 +42,63 @@ jobs:
           grep -q hadoop-aws-3.3.4.jar scripts/fetch-jars.sh
           grep -q hadoop-common-3.3.4.jar scripts/fetch-jars.sh
           docker compose -f docker-compose.yaml config -q
+          docker compose -f docker-compose.yaml --profile spark-cluster config -q
           docker compose -f docker-compose.dev.yaml config -q
 
       - name: every published port binds to localhost
         run: |
-          docker compose -f docker-compose.yaml config --format json | python3 -c '
+          docker compose -f docker-compose.yaml --profile spark-cluster config --format json | python3 -c '
           import json, sys
           bad = [(name, p) for name, svc in json.load(sys.stdin)["services"].items()
                  for p in svc.get("ports", []) if p.get("host_ip") != "127.0.0.1"]
           print("\n".join(f"{n}: {p}" for n, p in bad) or "all published ports bind to 127.0.0.1")
           sys.exit(1 if bad else 0)'
+
+  # Bronze -> Silver -> Gold on a real PySpark session in local mode, over
+  # fixture files in a temp directory (no MinIO). The `checks` job skips these
+  # tests because it has no PySpark; REQUIRE_SPARK=1 here makes a missing
+  # PySpark or Java a failure, so this job cannot pass by skipping.
+  etl-spark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      REQUIRE_SPARK: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: astral-sh/setup-uv@v6
+      - name: bronze, silver, gold on local Spark
+        run: >
+          uv run --no-project --python 3.12
+          --with pyspark==3.5.5
+          --with pytest --with pytest-mock --with pandas --with pyyaml
+          --with requests --with httpx
+          python -m pytest tests/test_etl_local_spark.py -q -o addopts="" -rs
+
+  # The DAG file parses under the real Airflow, not the test stubs. Airflow 2.8.1
+  # supports Python 3.8-3.11 only, and installs only against its published
+  # constraints for the interpreter in use (3.11 here). REQUIRE_AIRFLOW=1 turns
+  # a missing Airflow into a failure.
+  dag-import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      REQUIRE_AIRFLOW: "1"
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__CORE__UNIT_TEST_MODE: "True"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+      - name: install Airflow 2.8.1 with the official constraints
+        run: |
+          uv venv --python 3.11 "$RUNNER_TEMP/airflow-venv"
+          uv pip install --python "$RUNNER_TEMP/airflow-venv/bin/python" \
+            "apache-airflow==2.8.1" pytest pytest-mock pandas pyyaml requests \
+            --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-2.8.1/constraints-3.11.txt"
+      - name: DAG imports with no errors
+        run: >
+          "$RUNNER_TEMP/airflow-venv/bin/python" -m pytest
+          tests/test_dag_import.py -q -o addopts="" -rs

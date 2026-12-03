@@ -40,6 +40,19 @@ if 'structlog' not in sys.modules:
     })
 
 # -------------------- Optional heavy libraries --------------------
+# Stub a library only when it is not installed. The CI jobs that install real
+# PySpark (ETL on local Spark) or real Airflow (DagBag import) must see the real
+# packages; the plain unit job installs neither and keeps the stubs.
+import importlib.util
+
+
+def _installed(top_level_name):
+    return importlib.util.find_spec(top_level_name) is not None
+
+
+REAL_PYSPARK = _installed('pyspark')
+REAL_AIRFLOW = _installed('airflow')
+
 for heavy_mod in (
     'torch',
     'pyspark',
@@ -57,6 +70,8 @@ for heavy_mod in (
     'airflow.utils.state',
     'airflow.utils.session',
 ):
+    if (heavy_mod.startswith('pyspark') and REAL_PYSPARK) or (heavy_mod.startswith('airflow') and REAL_AIRFLOW):
+        continue
     if heavy_mod not in sys.modules:
         _stub_module(heavy_mod)
 
@@ -139,7 +154,8 @@ if 'prometheus_client' in sys.modules:
         setattr(pc, name, _Metric)
 
 # airflow.utils.dates.days_ago stub
-_stub_module('airflow.utils.dates', {'days_ago': lambda n: None})
+if not REAL_AIRFLOW:
+    _stub_module('airflow.utils.dates', {'days_ago': lambda n: None})
 
 # airflow.utils.state extended enums
 if 'airflow.utils.state' in sys.modules:
@@ -152,8 +168,9 @@ if 'chromadb' in sys.modules:
     _stub_module('chromadb.config', {'Settings': type('Settings', (), {})})
 
 # pyspark.sql.DataFrame stub
-_stub_module('pyspark.sql.dataframe', {'DataFrame': type('DataFrame', (), {})})
-if 'pyspark.sql' in sys.modules:
+if not REAL_PYSPARK:
+    _stub_module('pyspark.sql.dataframe', {'DataFrame': type('DataFrame', (), {})})
+if 'pyspark.sql' in sys.modules and not REAL_PYSPARK:
     ps_sql = sys.modules['pyspark.sql']
     if not hasattr(ps_sql, 'DataFrame'):
         ps_sql.DataFrame = type('DataFrame', (), {})
@@ -196,7 +213,8 @@ else:
     _stub_module('airflow.dags.scrape_etl_embed_dag')
 
 # pyspark.sql.types stub
-_stub_module('pyspark.sql.types', {'StructType': object, 'StructField': object, 'StringType': object, 'TimestampType': object})
+if not REAL_PYSPARK:
+    _stub_module('pyspark.sql.types', {'StructType': object, 'StructField': object, 'StringType': object, 'TimestampType': object})
 
 # Alias top-level package names used by fallback imports
 if 'src.embeddings' in sys.modules and 'embeddings' not in sys.modules:
@@ -213,3 +231,19 @@ torch.cuda = types.SimpleNamespace(is_available=lambda: False)
 
 # aiohttp stub
 _stub_module('aiohttp', {'ClientSession': object}) 
+
+# ------------------------------------------------------------------
+# Fixtures shared by every test
+# ------------------------------------------------------------------
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _no_embedding_backoff(monkeypatch):
+    """Embedding retries sleep 0.5 s then 1 s; tests must not wait for that."""
+    try:
+        import src.embeddings.embedder as embedder_module
+    except Exception:
+        return
+    monkeypatch.setattr(embedder_module, "EMBED_RETRY_BACKOFF_S", 0.0)

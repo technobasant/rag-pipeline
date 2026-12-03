@@ -148,15 +148,16 @@ class TestFastAPIEndpoints:
             response = self.client.get("/ask")
             assert response.status_code == 422
             
-            # Valid question but services unavailable - should return 200 with error message
+            # Valid question but retrieval is down: a 503 with a short message,
+            # not a 200 that looks like an answer.
             response = self.client.get("/ask", params={"question": "test"})
-            assert response.status_code == 200
-            data = response.json()
-            assert "error" in data or "answer" in data
-            
-            # Test with valid parameters but service errors
+            assert response.status_code == 503
+            assert "Retrieval is unavailable" in response.json()["detail"]
+            assert "No embedding methods available" not in response.text  # the cause stays in the log
+
+            # Same with other valid parameters
             response = self.client.get("/ask", params={"question": "test", "top_k": 5, "similarity_threshold": 0.7})
-            assert response.status_code == 200
+            assert response.status_code == 503
     
     def test_ask_endpoint_fallback(self):
         """Test ask endpoint fallback behavior."""
@@ -346,13 +347,9 @@ class TestAPIErrorHandling:
             
             response = self.client.get("/ask", params={"question": "test question"})
             
-            # Should handle error gracefully
-            assert response.status_code in [200, 500]
-            
-            if response.status_code == 200:
-                data = response.json()
-                # Should provide fallback response
-                assert "answer" in data or "error" in data
+            # A dependency outage is a 503 with a short message, never a 200 answer.
+            assert response.status_code == 503
+            assert "Embedding service failed" not in response.text  # the cause stays in the log
     
     def test_middleware_functionality(self):
         """Test middleware is working."""

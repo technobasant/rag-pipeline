@@ -57,8 +57,17 @@ def run_command(cmd, description):
 
 
 def run_unit_tests(verbose=False, coverage=False):
-    """Run unit tests."""
-    cmd = [sys.executable, '-m', 'pytest', 'tests/', '-m', 'unit']
+    """Run the unit suite: every test that needs no running service.
+
+    Nothing in tests/ carries the `unit` marker, so selecting `-m unit` ran zero
+    tests. Select by exclusion instead. The spark and airflow tests have their
+    own CI jobs (they need Java + PySpark, and real Airflow) and skip locally
+    when those are missing.
+    """
+    cmd = [
+        sys.executable, '-m', 'pytest', 'tests/',
+        '-m', 'not integration and not spark and not airflow',
+    ]
     
     if verbose:
         cmd.append('-v')

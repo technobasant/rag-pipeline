@@ -75,20 +75,20 @@ up: .env.docker
 	docker compose up -d
 	@echo "Services started. Access points (credentials are local development defaults):"
 	@echo "  - Airflow UI: http://localhost:8080 (airflow/airflow)"
-	@echo "  - Spark Master UI: http://localhost:8081"
 	@echo "  - MinIO Console: http://localhost:9001 (minioadmin/minioadmin)"
 	@echo "  - RAG API: http://localhost:8001/docs"
 	@echo "  - Chroma: http://localhost:8000"
 
 down: .env.docker
 	@echo "Stopping all services..."
-	docker compose down
+	docker compose --profile spark-cluster down
 
 # Removes this project's containers, networks and volumes only. It does not
 # prune Docker system-wide: other projects' stopped containers and images stay.
+# The spark-cluster profile is named so its containers go too if it was started.
 clean: .env.docker
 	@echo "Cleaning up data, logs, and this project's Docker volumes..."
-	docker compose down -v --remove-orphans
+	docker compose --profile spark-cluster down -v --remove-orphans
 	rm -rf data/raw/* data/bronze/* data/silver/* data/gold/* lineage/*
 	@echo "Cleanup complete!"
 

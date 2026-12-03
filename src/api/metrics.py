@@ -21,6 +21,15 @@ def get_metrics_registry():
         _metrics_registry = CollectorRegistry()
     return _metrics_registry
 
+def _configured_model() -> str:
+    """Model name the completion calls use (the LITELLM_MODEL setting)."""
+    try:
+        from ..common.llm_client import LITELLM_MODEL
+    except ImportError:
+        from common.llm_client import LITELLM_MODEL
+    return LITELLM_MODEL.replace("ollama/", "")
+
+
 # Initialize metrics with custom registry
 def _init_metrics():
     """Initialize metrics with proper registry handling."""
@@ -91,13 +100,15 @@ def _init_metrics():
         registry=registry
     )
 
+    model_name = _configured_model()
+
     # Service info - use a different approach for service information
     try:
         service_info = Info('rag_api_info', 'RAG API service information', registry=registry)
         # Set the info using the correct method
         service_info.info({
             'version': '1.0.0',
-            'model': 'llama3.2:1b'
+            'model': model_name
         })
     except (AttributeError, TypeError) as e:
         # Fallback: use a simple Gauge for service info if Info doesn't work
@@ -109,7 +120,7 @@ def _init_metrics():
                 ['version', 'model'],
                 registry=registry
             )
-            service_info.labels(version='1.0.0', model='llama3.2:1b').set(1)
+            service_info.labels(version='1.0.0', model=model_name).set(1)
         except (AttributeError, TypeError) as e2:
             # Final fallback: simple gauge without labels
             logger.warning(f"Gauge with labels failed ({e2}), using simple gauge")

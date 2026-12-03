@@ -122,8 +122,12 @@ class Config:
             backend=os.getenv("STORAGE_BACKEND", "minio"),
             # MinIO
             minio_endpoint=os.getenv("MINIO_ENDPOINT", "localhost:9000"),
-            minio_access_key=os.getenv("MINIO_ROOT_USER", "minioadmin"),
-            minio_secret_key=os.getenv("MINIO_ROOT_PASSWORD", "minioadmin123"),
+            # MINIO_ROOT_USER / MINIO_ROOT_PASSWORD are the source of truth: the
+            # MinIO server and minio-setup start with them. MINIO_ACCESS_KEY /
+            # MINIO_SECRET_KEY (what Spark reads) apply only when the root pair
+            # is unset, for a MinIO or S3 endpoint the stack does not run.
+            minio_access_key=os.getenv("MINIO_ROOT_USER") or os.getenv("MINIO_ACCESS_KEY") or "minioadmin",
+            minio_secret_key=os.getenv("MINIO_ROOT_PASSWORD") or os.getenv("MINIO_SECRET_KEY") or "minioadmin",
             minio_bucket_name=os.getenv("MINIO_BUCKET_NAME", "datalake"),
             minio_secure=os.getenv("MINIO_SECURE", "false").lower() == "true",
             # S3

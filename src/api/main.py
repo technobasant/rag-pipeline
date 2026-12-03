@@ -12,6 +12,7 @@ from fastapi import FastAPI, HTTPException, Query, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse, Response, FileResponse
 from fastapi.staticfiles import StaticFiles
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 import httpx
 import structlog
@@ -26,7 +27,7 @@ try:
         track_llm_request, get_active_connections, get_metrics_registry
     )
     from ..embeddings.embedder import EmbeddingPipeline
-    from ..common.llm_client import get_embedding, get_completion, chat, stream_chat
+    from ..common.llm_client import get_embedding, get_completion, chat, stream_chat, LITELLM_MODEL
 except ImportError:
     # Direct execution fallback
     import sys
@@ -38,7 +39,7 @@ except ImportError:
         track_llm_request, get_active_connections, get_metrics_registry
     )
     from embeddings.embedder import EmbeddingPipeline
-    from common.llm_client import get_embedding, get_completion, chat, stream_chat
+    from common.llm_client import get_embedding, get_completion, chat, stream_chat, LITELLM_MODEL
 
 
 # Setup logging
@@ -75,6 +76,10 @@ embedding_pipeline: Optional[EmbeddingPipeline] = None
 # Default similarity threshold for relevance filtering
 SIMILARITY_DEFAULT = 0.25
 
+# Model name the completion calls use (get_completion strips the "ollama/"
+# prefix the same way), reported as the label on the LLM metrics.
+LLM_MODEL_NAME = LITELLM_MODEL.replace("ollama/", "")
+
 
 # --------------------------
 # Helper utilities
@@ -108,6 +113,7 @@ class RAGResponse(BaseModel):
     query: str = Field(..., description="Original query")
     response_time: float = Field(..., description="Response time in seconds")
     timestamp: str = Field(..., description="Response timestamp")
+    grounded: bool = Field(..., description="True when the answer was generated from retrieved sources, false when no source passed the similarity threshold")
 
 
 class HealthResponse(BaseModel):
@@ -324,9 +330,9 @@ async def health_check():
                 # Fallback: direct HTTP heartbeat request to determine liveness even if SDK fails
                 try:
                     import requests
-                    heartbeat_url = f"http://{config.chroma.host}:{config.chroma.port}/api/v1/heartbeat"
+                    heartbeat_url = f"http://{config.chroma.host}:{config.chroma.port}/api/v2/heartbeat"
                     resp = requests.get(heartbeat_url, timeout=2)
-                    # Treat 200 OK as healthy; 404 Not Found still means the server is reachable but the route is missing
+                    # Chroma 1.x serves /api/v2/heartbeat (the v1 route answers 410 Gone). Treat 200 OK as healthy; 404 still means the server is reachable but the route is missing
                     if resp.status_code in (200, 404):
                         # Server reachable, now attempt to list collections via HTTP client for richer info
                         try:
@@ -393,27 +399,33 @@ async def health_check():
 
 @app.get("/ask")
 def ask(
-    question: str,
-    top_k: int = 3,
+    question: str = Query(..., min_length=1, max_length=2000, description="Question to ask the RAG system"),
+    top_k: int = Query(3, ge=1, le=20, description="Number of similar documents to retrieve"),
     similarity_threshold: float = Query(SIMILARITY_DEFAULT, ge=0.0, le=1.0, description="Minimum similarity threshold for relevant documents"),
     include_meta: bool = Query(False, description="Include additional metadata fields in response")
 ):
     """
-    Enhanced RAG endpoint with fallback logic and similarity thresholds.
-    Provides intelligent responses even when no relevant documents are found.
+    RAG endpoint with similarity thresholds.
+
+    Every 200 response has answer, sources, query, response_time, timestamp and
+    grounded. grounded is true when at least one retrieved chunk passed the
+    similarity threshold and was used as context; false when retrieval worked
+    but found nothing relevant, in which case the model answers from general
+    knowledge and says so. When retrieval itself fails (embedding service or
+    Chroma) or the language model is unavailable, the answer is a 503 with a
+    short message; the underlying error goes to the log, not to the client.
     """
-    import logging
-    logger = logging.getLogger(__name__)
     start_time = time.time()
-    
+
+    if not question.strip():
+        raise HTTPException(status_code=422, detail="question must not be blank")
+
+    threshold_val = float(similarity_threshold)
+
+    # 1-2. Embed the question and retrieve the top_k chunks from Chroma. Any
+    # failure here is a dependency outage, not an empty result.
     try:
-        # Ensure similarity_threshold is properly converted to float
-        threshold_val = float(similarity_threshold)
-        
-        # 1. Embed the question using llm_client
         question_embedding = get_embedding(question)
-        
-        # 2. Retrieve top_k sources from ChromaDB
         vector_start = time.time()
         pipeline = EmbeddingPipeline()
         results = pipeline.vector_store.query_similar(
@@ -421,131 +433,129 @@ def ask(
             n_results=top_k
         )
         track_vector_search(time.time() - vector_start)
-        
-        # 3. Filter results by similarity threshold
-        relevant_docs = []
-        relevant_sources = []
-        
-        if results.get('documents') and results['documents'][0]:
-            documents = results['documents'][0]
-            metadatas = results['metadatas'][0] if results.get('metadatas') else [{}] * len(documents)
-            distances = results['distances'][0] if results.get('distances') else [1.0] * len(documents)
-            
-            for doc, metadata, distance in zip(documents, metadatas, distances):
-                # Chroma may return distances as Decimal or str; coerce to float
-                try:
-                    distance_val = float(distance)
-                except (TypeError, ValueError):
-                    # If conversion fails skip this entry with warning
-                    logger.warning("Invalid distance value from Chroma - value: %s, type: %s", str(distance), type(distance).__name__)
-                    continue
-                
-                # Convert Chroma distance → similarity (0..1)
-                similarity_score = distance_to_similarity(distance_val)
-                
-                if similarity_score >= threshold_val:
-                    relevant_docs.append(doc)
-                    content_preview = doc[:200] + "..." if len(doc) > 200 else doc
-                    relevant_sources.append({
-                        # Promote common metadata fields to top-level keys the UI expects
-                        'title': metadata.get('title', f'Document {len(relevant_sources)+1}'),
-                        'url': metadata.get('url', ''),
-                        'content': doc,
-                        'content_preview': content_preview,
-                        'similarity_score': float(similarity_score),
-                        'metadata': metadata
-                    })
-                    
-                logger.debug("Document similarity",
-                           similarity_score=similarity_score,
-                           threshold=threshold_val,
-                           relevant=similarity_score >= threshold_val)
-        
-        # 4. Generate answer with context or fallback
-        llm_start = time.time()
-        
-        if relevant_docs:
-            # Use RAG with relevant context
-            context = "\n\n".join(relevant_docs)
-            prompt = f"""Based on the following context, please answer the question. If the context doesn't contain enough information to fully answer the question, please say so and provide what information you can.
+    except Exception as e:
+        logger.error(
+            "Retrieval failed for question '%s': %s",
+            question[:50],
+            str(e),
+            exc_info=True,
+        )
+        track_rag_query(False, time.time() - start_time, 0)
+        raise HTTPException(
+            status_code=503,
+            detail="Retrieval is unavailable (embedding service or vector store). Try again shortly.",
+        )
+
+    # 3. Filter results by similarity threshold
+    relevant_docs = []
+    relevant_sources = []
+
+    if results.get('documents') and results['documents'][0]:
+        documents = results['documents'][0]
+        metadatas = results['metadatas'][0] if results.get('metadatas') else [{}] * len(documents)
+        distances = results['distances'][0] if results.get('distances') else [1.0] * len(documents)
+
+        for doc, metadata, distance in zip(documents, metadatas, distances):
+            # Chroma may return distances as Decimal or str; coerce to float
+            try:
+                distance_val = float(distance)
+            except (TypeError, ValueError):
+                # If conversion fails skip this entry with warning
+                logger.warning("Invalid distance value from Chroma - value: %s, type: %s", str(distance), type(distance).__name__)
+                continue
+
+            # Convert Chroma distance → similarity (0..1)
+            similarity_score = distance_to_similarity(distance_val)
+
+            if similarity_score >= threshold_val:
+                relevant_docs.append(doc)
+                content_preview = doc[:200] + "..." if len(doc) > 200 else doc
+                relevant_sources.append({
+                    # Promote common metadata fields to top-level keys the UI expects
+                    'title': metadata.get('title', f'Document {len(relevant_sources)+1}'),
+                    'url': metadata.get('url', ''),
+                    'content': doc,
+                    'content_preview': content_preview,
+                    'similarity_score': float(similarity_score),
+                    'metadata': metadata
+                })
+
+            logger.debug("Document similarity %.3f (threshold %.3f, relevant=%s)",
+                         similarity_score, threshold_val, similarity_score >= threshold_val)
+
+    grounded = bool(relevant_docs)
+
+    # 4. Generate the answer from the context, or say that there is none
+    llm_start = time.time()
+
+    if grounded:
+        context = "\n\n".join(relevant_docs)
+        prompt = f"""Based on the following context, please answer the question. If the context doesn't contain enough information to fully answer the question, please say so and provide what information you can.
 
 Context: {context}
 
 Question: {question}
 
 Answer:"""
-            logger.info("Using RAG with context - question: %s, relevant_docs_count: %d",
-                       question[:50], len(relevant_docs))
-        else:
-            # Fallback to general knowledge
-            prompt = f"""I don't have specific documents in my knowledge base that are relevant to your question (similarity threshold: {threshold_val}). However, I can provide a general answer based on my training:
+        logger.info("Using RAG with context - question: %s, relevant_docs_count: %d",
+                   question[:50], len(relevant_docs))
+    else:
+        prompt = f"""I don't have specific documents in my knowledge base that are relevant to your question (similarity threshold: {threshold_val}). However, I can provide a general answer based on my training:
 
 Question: {question}
 
 Please provide a helpful answer based on general knowledge, and mention that this response is not based on specific documents in the knowledge base."""
-            logger.info("Using fallback response - question: %s, threshold: %f",
-                       question[:50], threshold_val)
-        
-        answer = get_completion(prompt)
-        track_llm_request("llama3.2:1b", True, time.time() - llm_start, len(answer.split()))
-        
-        # Track overall RAG query
-        track_rag_query(True, time.time() - start_time, len(relevant_docs))
-        
-        # Core response (required by spec)
-        response = {
-            "answer": answer,
-            "sources": relevant_sources,
-            "query": question,
-            "response_time": time.time() - start_time,
-            "timestamp": datetime.utcnow().isoformat()
-        }
+        logger.info("No source above the threshold, answering without context - question: %s, threshold: %f",
+                   question[:50], threshold_val)
 
-        # Optional diagnostic fields for UI/debugging
-        if include_meta:
-            response.update({
-                "context_used": len(relevant_docs) > 0,
-                "similarity_threshold": threshold_val,
-                "total_documents_found": len(results.get('documents', [[]])[0]),
-                "relevant_documents_count": len(relevant_docs)
-            })
-        
-        return response
-        
+    try:
+        answer = get_completion(prompt)
+        if not isinstance(answer, str) or not answer.strip():
+            raise ValueError("the model returned an empty completion")
     except Exception as e:
-        # Avoid passing unsupported keyword arguments to the stdlib logger
         logger.error(
-            "RAG API error while answering question '%s': %s",
+            "LLM completion failed for question '%s': %s",
             question[:50],
             str(e),
             exc_info=True,
         )
-        track_rag_query(False, time.time() - start_time, 0)
-        
-        # Provide fallback response even on error
-        try:
-            fallback_prompt = f"""There was an error accessing the knowledge base. Please provide a helpful general answer to this question:
+        track_llm_request(LLM_MODEL_NAME, False, time.time() - llm_start, 0)
+        track_rag_query(False, time.time() - start_time, len(relevant_docs))
+        raise HTTPException(status_code=503, detail="Language model is unavailable. Try again shortly.")
 
-Question: {question}
+    track_llm_request(LLM_MODEL_NAME, True, time.time() - llm_start, len(answer.split()))
 
-Note: This response is based on general knowledge only, not specific documents."""
-            
-            fallback_answer = get_completion(fallback_prompt)
-            return {
-                "answer": fallback_answer,
-                "sources": [],
-                "context_used": False,
-                "error": f"Knowledge base error: {str(e)}",
-                "fallback_used": True
-            }
-        except Exception as fallback_error:
-            logger.error("Fallback response failed: %s", str(fallback_error), exc_info=True)
-            return {"error": f"Complete system error: {str(e)}"}
+    # Track overall RAG query
+    track_rag_query(True, time.time() - start_time, len(relevant_docs))
+
+    response = {
+        "answer": answer,
+        "sources": relevant_sources,
+        "query": question,
+        "response_time": time.time() - start_time,
+        "timestamp": datetime.utcnow().isoformat(),
+        "grounded": grounded
+    }
+
+    # Optional diagnostic fields for UI/debugging
+    if include_meta:
+        response.update({
+            "context_used": grounded,
+            "similarity_threshold": threshold_val,
+            "total_documents_found": len(results.get('documents', [[]])[0]),
+            "relevant_documents_count": len(relevant_docs)
+        })
+
+    return response
 
 
 @app.get("/collection/info")
-async def get_collection_info(pipeline: EmbeddingPipeline = Depends(get_embedding_pipeline)):
-    """Get information about the document collection."""
+def get_collection_info(pipeline: EmbeddingPipeline = Depends(get_embedding_pipeline)):
+    """Get information about the document collection.
+
+    A plain def: FastAPI runs it in a worker thread, so the blocking Chroma
+    call cannot stall the event loop (and with it /health).
+    """
     try:
         info = pipeline.vector_store.get_collection_info()
         return JSONResponse(content=info)
@@ -560,14 +570,18 @@ async def get_collection_info(pipeline: EmbeddingPipeline = Depends(get_embeddin
 
 
 @app.get("/search")
-async def search_documents(
+def search_documents(
     query: str = Query(..., description="Search query"),
     top_k: int = Query(10, ge=1, le=50, description="Number of results to return"),
     similarity_threshold: float = Query(SIMILARITY_DEFAULT, ge=0.0, le=1.0, description="Minimum similarity threshold"),
     include_scores: bool = Query(True, description="Include similarity scores in response"),
     pipeline: EmbeddingPipeline = Depends(get_embedding_pipeline)
 ):
-    """Enhanced search for similar documents with similarity filtering."""
+    """Enhanced search for similar documents with similarity filtering.
+
+    A plain def: the embedding and Chroma calls block, so FastAPI runs the
+    handler in a worker thread instead of on the event loop.
+    """
     try:
         # Ensure similarity_threshold is properly converted to float
         threshold_val = float(similarity_threshold)
@@ -635,7 +649,7 @@ async def search_documents(
 
 
 @app.get("/similarity/validate")
-async def validate_similarity_search(
+def validate_similarity_search(
     query: str = Query(..., description="Test query for similarity validation"),
     test_thresholds: List[float] = Query([0.1, 0.3, 0.5, 0.7, 0.9], description="Similarity thresholds to test"),
     top_k: int = Query(10, ge=1, le=50, description="Number of results to retrieve"),
@@ -722,11 +736,15 @@ async def validate_similarity_search(
 async def get_metrics():
     """Get basic metrics for monitoring."""
     try:
-        pipeline = get_embedding_pipeline()
-        collection_info = pipeline.vector_store.get_collection_info()
-        
-        # Check service health
-        ollama_healthy = await ollama_client.health_check()
+        def read_collection_info():
+            return get_embedding_pipeline().vector_store.get_collection_info()
+
+        # The Chroma count is a blocking call: run it in the thread pool, next
+        # to the async Ollama probe, so the event loop stays free for /health.
+        collection_info, ollama_healthy = await asyncio.gather(
+            run_in_threadpool(read_collection_info),
+            ollama_client.health_check(),
+        )
         
         metrics_text = f"""# HELP collection_document_count Number of documents in collection
 # TYPE collection_document_count gauge
@@ -786,7 +804,7 @@ async def metrics_middleware(request, call_next):
 
 
 @app.get("/ask/stream")
-async def ask_question_stream(
+def ask_question_stream(
     question: str = Query(..., description="Question to ask the RAG system"),
     top_k: int = Query(5, ge=1, le=20, description="Number of similar documents to retrieve"),
     similarity_threshold: float = Query(SIMILARITY_DEFAULT, ge=0.0, le=1.0, description="Minimum similarity threshold for relevant documents"),
@@ -799,8 +817,13 @@ async def ask_question_stream(
             detail="Streaming is not enabled. Set API_STREAMING_ENABLED=true to enable."
         )
     
-    async def generate_stream():
-        """Generate the enhanced streaming response with fallback logic."""
+    def generate_stream():
+        """Generate the enhanced streaming response with fallback logic.
+
+        A sync generator on purpose: the embedding, Chroma and LLM calls all
+        block, and StreamingResponse iterates a sync generator in a worker
+        thread, so a slow stream cannot freeze the event loop.
+        """
         start_time = datetime.utcnow()
         
         try:

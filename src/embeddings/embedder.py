@@ -4,6 +4,7 @@ Embedding generation module using SentenceTransformers and Chroma vector databas
 
 import os
 import json
+import time
 from typing import List, Dict, Optional, Any, Tuple
 from datetime import datetime
 
@@ -26,6 +27,17 @@ VECTOR_DB = os.environ.get("VECTOR_DB", "chroma").lower()
 EMBEDDING_DEVICE = os.environ.get("EMBEDDING_DEVICE", "auto").lower()
 EMBEDDING_BACKEND = os.environ.get("EMBEDDING_BACKEND", "sentence_transformers").lower()
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "nomic-embed-text")
+
+# ------------------------  Embedding reliability  ---------------------------
+
+# Chunks embedded (and upserted) per batch.
+EMBED_BATCH_SIZE = 64
+# Tries per text before it counts as failed, and the first backoff in seconds
+# (doubles after each failed try: 0.5 s, then 1 s).
+EMBED_MAX_ATTEMPTS = 3
+EMBED_RETRY_BACKOFF_S = float(os.getenv("EMBED_RETRY_BACKOFF_S", "0.5"))
+# The run fails when more than this share of chunks cannot be embedded.
+EMBED_MAX_FAILURE_RATE = float(os.getenv("EMBED_MAX_FAILURE_RATE", "0.10"))
 
 # -------------------------  Chunking configuration  -------------------------
 
@@ -88,6 +100,56 @@ def save_embeddings(embeddings, ids):
         except ImportError:
             print("[ERROR] chromadb not installed. Please install chromadb for Chroma support.")
 
+def _parse_scraped_at(values: pd.Series) -> pd.Series:
+    """Parse scraped_at strings into UTC timestamps.
+
+    The scraper writes datetime.isoformat(), which drops the microseconds when
+    they are exactly zero. pandas 2 would infer the format from the first value
+    and turn every value in the other shape into NaT, so ISO8601 is explicit.
+    """
+    if int(pd.__version__.split(".")[0]) >= 2:
+        return pd.to_datetime(values, errors="coerce", utc=True, format="ISO8601")
+    return pd.to_datetime(values, errors="coerce", utc=True)
+
+
+def latest_per_url(df: pd.DataFrame) -> pd.DataFrame:
+    """Keep the newest row per url (by scraped_at), not an arbitrary one.
+
+    Gold already holds one row per url; this protects the embedder from a Gold
+    table written by an older run that kept every scrape.
+    """
+    if df.empty or "url" not in df.columns:
+        return df
+    if "scraped_at" in df.columns:
+        df = df.assign(_scraped=_parse_scraped_at(df["scraped_at"])).sort_values(
+            "_scraped", kind="stable", na_position="first"
+        )
+        df = df.drop(columns="_scraped")
+    return df.drop_duplicates(subset=["url"], keep="last").reset_index(drop=True)
+
+
+def _embed_with_retry(text, model=None, logger=None):
+    """Embed one text, trying up to EMBED_MAX_ATTEMPTS times with a short backoff.
+
+    Returns the vector, or None when every try failed. An empty text is not
+    retried: it will never succeed.
+    """
+    last_error = None
+    for attempt in range(1, EMBED_MAX_ATTEMPTS + 1):
+        try:
+            return get_embedding(text, model=model)
+        except ValueError as e:
+            last_error = e
+            break
+        except Exception as e:
+            last_error = e
+            if attempt < EMBED_MAX_ATTEMPTS:
+                time.sleep(EMBED_RETRY_BACKOFF_S * (2 ** (attempt - 1)))
+    if logger is not None:
+        logger.error(f"Embedding failed for text: {text[:30]}...", error=str(last_error))
+    return None
+
+
 class EmbeddingGenerator:
     """Generate embeddings using SentenceTransformers or Ollama."""
     
@@ -97,15 +159,12 @@ class EmbeddingGenerator:
         self.logger.info("Using llm_client.get_embedding for embeddings", model=self.model)
 
     def embed_texts(self, texts):
-        embeddings = []
-        for text in texts:
-            try:
-                emb = get_embedding(text, model=self.model)
-                embeddings.append(emb)
-            except Exception as e:
-                self.logger.error(f"Embedding failed for text: {text[:30]}...", error=str(e))
-                embeddings.append(None)
-        return embeddings
+        """Embed each text; the result lines up with *texts*.
+
+        A text that still fails after the retries has None in its place, so the
+        caller can drop that chunk together with its id and metadata.
+        """
+        return [_embed_with_retry(text, model=self.model, logger=self.logger) for text in texts]
 
 
 class ChromaVectorStore:
@@ -179,6 +238,37 @@ class ChromaVectorStore:
         
         self.logger.info("Successfully added all documents to Chroma")
     
+    def replace_page(
+        self,
+        url: str,
+        ids: List[str],
+        embeddings: List[List[float]],
+        documents: List[str],
+        metadatas: List[Dict[str, Any]],
+        batch_size: int = 100,
+    ) -> int:
+        """Replace every chunk of one page.
+
+        Deletes whatever the collection holds for *url* and upserts the new
+        chunks, so a page that shrank leaves no stale chunk behind and a rerun
+        with the same content leaves the count unchanged. Errors propagate.
+        """
+        self.connect()
+        self.collection.delete(where={"url": url})
+        for i in range(0, len(ids), batch_size):
+            self.collection.upsert(
+                ids=ids[i:i + batch_size],
+                embeddings=embeddings[i:i + batch_size],
+                documents=documents[i:i + batch_size],
+                metadatas=metadatas[i:i + batch_size],
+            )
+        return len(ids)
+
+    def delete_page(self, url: str) -> None:
+        """Remove every chunk stored for one page."""
+        self.connect()
+        self.collection.delete(where={"url": url})
+
     def query_similar(
         self,
         query_embedding: List[float],
@@ -291,7 +381,14 @@ class EmbeddingPipeline:
         return df
     
     def process_embeddings(self, reset_collection: bool = False) -> Dict[str, Any]:
-        """Process Gold data and generate embeddings."""
+        """Embed the newest scrape of every page and load it into Chroma.
+
+        Works page by page: chunk, embed in batches, then replace that page's
+        chunks in the collection. Memory stays at one page of chunks and vectors,
+        and a rerun does not change the collection count. A chunk that cannot be
+        embedded (3 tries) is dropped; the run raises when more than
+        EMBED_MAX_FAILURE_RATE of all chunks fail, and on any Chroma error.
+        """
         with LineageContext(
             job_name="embedding_generation",
             tracker=lineage_tracker,
@@ -304,78 +401,79 @@ class EmbeddingPipeline:
             if reset_collection:
                 self.vector_store.reset_collection()
             
-            # Load Gold data
-            gold_df = self.load_gold_data()
-            # Deduplicate by URL to ensure unique IDs for ChromaDB
-            gold_df = gold_df.drop_duplicates(subset=['url'])
+            # Load Gold data, newest scrape per URL
+            gold_df = latest_per_url(self.load_gold_data())
             
             if gold_df.empty:
                 self.logger.warning("No Gold data found for embedding generation")
                 return {"status": "no_data", "embeddings_generated": 0}
             
-            # ----------------------
-            # New: chunk each page
-            # ----------------------
-
-            all_chunk_ids: List[str] = []
-            all_texts: List[str] = []
-            all_metadatas: List[Dict[str, Any]] = []
-
-            for idx, row in gold_df.iterrows():
+            # Count chunks first (text splitting only, nothing is kept) so the
+            # failure rate has a fixed denominator and a dead embedding backend
+            # fails the run early instead of after every chunk has retried.
+            total_chunks = sum(len(chunk_text(str(content))) for content in gold_df["content"])
+            max_failures = int(EMBED_MAX_FAILURE_RATE * total_chunks)
+            self.logger.info("Prepared pages for embedding", pages=len(gold_df), total_chunks=total_chunks)
+            
+            embedded = 0
+            failed = 0
+            embedding_dimension = 0
+            
+            for _, row in gold_df.iterrows():
                 page_url = str(row["url"])
                 page_title = str(row["title"])
-                full_text = str(row["content"])
-
-                chunks = chunk_text(full_text)
+                chunks = chunk_text(str(row["content"]))
+                
                 if not chunks:
+                    # The page is empty now: nothing of it may stay in the collection.
+                    self.vector_store.delete_page(page_url)
                     continue
-
-                total_chunks = len(chunks)
-                for i, chunk in enumerate(chunks):
-                    chunk_id = f"{page_url}#chunk{i}"
-                    all_chunk_ids.append(chunk_id)
-                    all_texts.append(chunk)
-
-                    all_metadatas.append({
-                        "url": page_url,
-                        "title": page_title,
-                        "scraped_at": str(row['scraped_at']),
-                        "source": str(row['source']),
-                        "content_length": len(chunk),
-                        "chunk_index": i,
-                        "total_chunks": total_chunks,
-                    })
-
-            self.logger.info("Prepared chunks for embedding", total_chunks=len(all_texts))
-
-            # Generate embeddings in batches to avoid memory spikes
-            embeddings: List[List[float]] = []
-            batch_size = 64
-            for b_start in range(0, len(all_texts), batch_size):
-                batch_texts = all_texts[b_start : b_start + batch_size]
-                embeddings.extend(self.embedding_generator.embed_texts(batch_texts))
-
-            if not embeddings:
-                self.logger.error("No embeddings generated after chunking.")
-                return None
-
-            # Add to Chroma
-            try:
-                self.vector_store.add_documents(
-                    ids=all_chunk_ids,
-                    embeddings=embeddings,
-                    documents=all_texts,
-                    metadatas=all_metadatas
+                
+                page_ids: List[str] = []
+                page_texts: List[str] = []
+                page_vectors: List[List[float]] = []
+                page_metadatas: List[Dict[str, Any]] = []
+                
+                for b_start in range(0, len(chunks), EMBED_BATCH_SIZE):
+                    batch = chunks[b_start : b_start + EMBED_BATCH_SIZE]
+                    vectors = self.embedding_generator.embed_texts(batch)
+                    for offset, (chunk, vector) in enumerate(zip(batch, vectors)):
+                        if vector is None or len(vector) == 0:
+                            failed += 1
+                            continue
+                        i = b_start + offset
+                        page_ids.append(f"{page_url}#chunk{i}")
+                        page_texts.append(chunk)
+                        page_vectors.append(list(vector))
+                        page_metadatas.append({
+                            "url": page_url,
+                            "title": page_title,
+                            "scraped_at": str(row["scraped_at"]),
+                            "source": str(row["source"]),
+                            "content_length": len(chunk),
+                            "chunk_index": i,
+                            "total_chunks": len(chunks),
+                        })
+                    if failed > max_failures:
+                        raise RuntimeError(
+                            f"Embedding failed for {failed} of {total_chunks} chunks "
+                            f"(limit {EMBED_MAX_FAILURE_RATE:.0%}); aborting before the collection is left half-updated"
+                        )
+                
+                if not page_ids:
+                    # Every chunk failed (within the limit): keep what Chroma holds for this page.
+                    self.logger.warning("No chunk of this page could be embedded; keeping its stored chunks", url=page_url)
+                    continue
+                
+                self.vector_store.replace_page(
+                    page_url, page_ids, page_vectors, page_texts, page_metadatas
                 )
-            except Exception as e:
-                # Handle duplicate ID errors and other ChromaDB exceptions
-                error_msg = str(e).lower()
-                if "duplicate" in error_msg or "already exists" in error_msg:
-                    self.logger.warning(f"Duplicate ID error: {e}. Skipping already embedded records and continuing.")
-                else:
-                    self.logger.error(f"Unexpected error during ChromaDB insert: {e}")
-                    # Re-raise non-duplicate errors
-                    raise
+                embedded += len(page_ids)
+                embedding_dimension = embedding_dimension or len(page_vectors[0])
+            
+            if embedded == 0:
+                self.logger.error("No embeddings generated after chunking.", failed_chunks=failed)
+                return {"status": "no_data", "embeddings_generated": 0, "failed_chunks": failed}
             
             # Get collection info
             collection_info = self.vector_store.get_collection_info()
@@ -385,8 +483,8 @@ class EmbeddingPipeline:
                 name="vector_embeddings",
                 namespace="chroma://documents",
                 stats={
-                    "embeddings_generated": len(embeddings),
-                    "embedding_dimension": len(embeddings[0]) if isinstance(embeddings[0], list) else 0,
+                    "embeddings_generated": embedded,
+                    "embedding_dimension": embedding_dimension,
                     "collection_total_count": collection_info["count"]
                 }
             )
@@ -394,8 +492,10 @@ class EmbeddingPipeline:
             
             result = {
                 "status": "success",
-                "embeddings_generated": len(embeddings),
-                "embedding_dimension": len(embeddings[0]) if isinstance(embeddings[0], list) else 0,
+                "pages": len(gold_df),
+                "embeddings_generated": embedded,
+                "failed_chunks": failed,
+                "embedding_dimension": embedding_dimension,
                 "collection_info": collection_info
             }
             
@@ -408,6 +508,8 @@ class EmbeddingPipeline:
         
         # Generate query embedding
         query_embedding = self.embedding_generator.embed_texts([query_text])[0]
+        if query_embedding is None:
+            raise RuntimeError("Could not embed the query text")
         
         # Query Chroma
         results = self.vector_store.query_similar(
@@ -473,15 +575,14 @@ if __name__ == "__main__":
 def embed_texts(texts, model=None):
     """
     Generate embeddings for a list of texts using LiteLLM client.
+    Each text is retried; one that still fails has None in its place.
     """
     import logging
     logger = logging.getLogger(__name__)
     embeddings = []
     for text in texts:
-        try:
-            emb = get_embedding(text, model=model)
-            embeddings.append(emb)
-        except Exception as e:
-            logger.error(f"Embedding failed for text: {text[:30]}... Error: {e}")
-            embeddings.append(None)
+        emb = _embed_with_retry(text, model=model)
+        if emb is None:
+            logger.error(f"Embedding failed for text: {text[:30]}...")
+        embeddings.append(emb)
     return embeddings

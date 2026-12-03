@@ -1,6 +1,6 @@
 # Data-Scrape-to-RAG Lakehouse
 
-An end-to-end, locally runnable scrape-to-RAG lakehouse. It scrapes a public documentation site into MinIO, refines the pages through Bronze, Silver and Gold layers with Spark, catalogs them in DuckDB, embeds the Gold chunks into Chroma, and answers questions through a FastAPI RAG API backed by a local Ollama model (via LiteLLM when installed). Airflow orchestrates the pipeline, OpenLineage events feed a Marquez lineage graph, and Prometheus and Grafana provide observability.
+An end-to-end, locally runnable scrape-to-RAG lakehouse. It scrapes a public documentation site into MinIO, refines the pages through Bronze, Silver and Gold layers with Spark, catalogs them in DuckDB, embeds the Gold chunks into Chroma, and answers questions through a FastAPI RAG API backed by a local Ollama model, called through the Ollama Python client (LiteLLM is optional and not installed in the images). Airflow orchestrates the pipeline, OpenLineage events feed a Marquez lineage graph, and Prometheus and Grafana provide observability.
 
 ## 🏗️ Architecture
 
@@ -11,10 +11,10 @@ An end-to-end, locally runnable scrape-to-RAG lakehouse. It scrapes a public doc
 - **Orchestration:** Apache Airflow 2.8 (`scrape_etl_embed_dag`: scrape → bronze → silver → gold → embed)
 - **Scraping:** requests + BeautifulSoup with robots.txt checks; optional Playwright engine for JavaScript-rendered pages (`SCRAPER_ENGINE`)
 - **Object storage:** MinIO (S3-compatible), `datalake` bucket with `raw/`, `bronze/`, `silver/` and `gold/` prefixes
-- **Transforms:** Apache Spark 3.5 (PySpark) writing Parquet for each layer. The ETL's `SparkSession` runs in local mode inside the Airflow container: the `spark-master` and `spark-worker` services in the compose file start and register, but the pipeline does not use them (they sit on a different Docker network from Airflow, and no master URL is passed to the session)
+- **Transforms:** Apache Spark 3.5 (PySpark) writing Parquet for each layer. The ETL's `SparkSession` runs in local mode inside the Airflow container: the compose file's `spark-master` and `spark-worker` services are opt-in (`docker compose --profile spark-cluster up -d`) and the pipeline does not connect to them, so the default stack does not start them
 - **Catalog:** DuckDB views over the lake layers (`data/catalog.duckdb`, created on the first run)
 - **Embeddings and vector store:** `all-MiniLM-L6-v2` embeddings served by Ollama, stored in Chroma
-- **LLM and API:** FastAPI (`/ask`, `/ask/stream`, `/search`, `/health`, `/metrics`, `/chat` web UI) calling Ollama (`qwen3:0.6b` by default) through `src/common/llm_client.py`, which uses LiteLLM when it is installed and the Ollama Python client otherwise
+- **LLM and API:** FastAPI (`/ask`, `/ask/stream`, `/search`, `/health`, `/metrics`, `/chat` web UI) calling Ollama (`qwen3:0.6b` by default) through `src/common/llm_client.py`. The images do not install LiteLLM (it is in neither requirements file), so every embedding and completion goes through the Ollama Python client; LiteLLM is an optional add-on (see "LLM Integration" below)
 - **Lineage:** OpenLineage events, Marquez API and Marquez Web UI
 - **Observability:** Prometheus metrics, provisioned Grafana dashboards, structlog JSON logs
 - **Tooling:** Docker Compose, Make, pytest
@@ -73,7 +73,7 @@ The credentials below are local development defaults. Change them before exposin
 - **MinIO Console**: <http://localhost:9001> (minioadmin/minioadmin, local development default)
 - **RAG API**: <http://localhost:8001/docs>
 - **Chroma DB**: <http://localhost:8000>
-- **Spark Master UI**: <http://localhost:8081>
+- **Spark Master UI**: <http://localhost:8081> (only with `--profile spark-cluster`, see Transforms above)
 - **Marquez Web UI**: <http://localhost:3001>
 
 ## 📊 Pipeline Overview
@@ -81,16 +81,26 @@ The credentials below are local development defaults. Change them before exposin
 1. **Scrape**: Web scraper fetches pages from docs.python.org and saves raw HTML, text and metadata to MinIO
 2. **Bronze**: Raw text and metadata joined and stored as Parquet
 3. **Silver**: Cleaned and normalized text data
-4. **Gold**: Chunked text ready for embedding
-5. **Embed**: Generate `all-MiniLM-L6-v2` vectors with Ollama and load them into Chroma
+4. **Gold**: Cleaned page text, one row per page. It is not chunked here
+5. **Embed**: The embedder splits the Gold text into chunks (`chunk_text`), generates `all-MiniLM-L6-v2` vectors with Ollama and loads them into Chroma
 6. **RAG**: Query interface with local LLM via Ollama
+
+### `/ask`
+
+`GET /ask?question=...&top_k=3`
+
+- `question` is required, 1 to 2000 characters. An empty, blank or longer question gets a 422.
+- `top_k` is optional, 1 to 20, default 3. A value outside that range gets a 422.
+- Every 200 response has `answer`, `sources`, `query`, `response_time` and `timestamp`, plus `grounded`: `true` when the answer used retrieved sources, `false` when retrieval worked but found nothing relevant (the model still answers, without context).
+- If retrieval fails (the embedding service or Chroma is unreachable) or the language model fails, the API returns 503 with a short message and no internal error text. It no longer answers 200 with an error field.
+- `/search`, `/collection/info` and `/ask/stream` do their blocking work off the event loop, so `/health` keeps answering while a query or a model call is running.
 
 ## 🔧 Configuration
 
 The containers read `.env.docker`, which `make setup` creates from the tracked `.env.docker.example` template. `.env.docker` is git-ignored, so edit it freely. `.env` (from `.env.example`) is a variant with `localhost` hosts for running modules outside Docker. All credentials in the templates are local development defaults, and the Airflow Fernet key and webserver secret key must be set for any real deployment.
 
 - `SCRAPE_BASE_URL`: Target website to scrape
-- `SCRAPE_MAX_PAGES`: Maximum pages to process
+- `SCRAPE_MAX_PAGES`: Read into the config but has no effect: the scraper fetches only the configured `urls.start_urls` and does not follow links
 - `OLLAMA_MODEL`: LLM model for RAG responses (default pulled automatically in `ollama-entrypoint.sh`)
 - `LITELLM_EMBED_MODEL`: Embedding model served by Ollama (default `mahonzhan/all-MiniLM-L6-v2`, also pulled in `ollama-entrypoint.sh`)
 
@@ -170,7 +180,7 @@ make down && make clean && make up
 
 **Out of memory:**
 
-- Reduce `SCRAPE_MAX_PAGES` in `.env.docker`
+- Trim `urls.start_urls` in `sample_config/site.yaml` (`SCRAPE_MAX_PAGES` has no effect, the scraper does not follow links)
 - Increase Docker memory limit
 
 **Scraping blocked:**
@@ -225,9 +235,9 @@ Getting scraped documentation into a RAG API through a layered lake (Bronze, Sil
 
 | File | What it does | What to change for your system |
 |---|---|---|
-| [`sample_config/site.yaml`](sample_config/site.yaml) | The scrape contract: the request headers, the start, follow and ignore URL patterns, the extraction selectors and the `skip_if_contains` quality rule. robots.txt is always honoured | `urls.start_urls` and the patterns, the selectors for your site's layout. Set the delay, user agent and page cap with `SCRAPE_DELAY_SECONDS`, `SCRAPE_USER_AGENT` and `SCRAPE_MAX_PAGES`; `SCRAPE_BASE_URL` is read into the config, but the scraper starts from `urls.start_urls` |
+| [`sample_config/site.yaml`](sample_config/site.yaml) | The scrape contract: the request headers, the start, follow and ignore URL patterns, the extraction selectors and the `skip_if_contains` quality rule. robots.txt is always honoured. The scraper fetches only the configured `urls.start_urls`: it does not follow links, so `max_depth` and `SCRAPE_MAX_PAGES` have no effect | `urls.start_urls` and the patterns, the selectors for your site's layout. Set the delay and user agent with `SCRAPE_DELAY_SECONDS` and `SCRAPE_USER_AGENT`; `SCRAPE_BASE_URL` is read into the config, but the scraper starts from `urls.start_urls` |
 | [`src/scraper/scraper.py`](src/scraper/scraper.py) | `RobotChecker` and `WebScraper`: robots.txt check before every fetch, URL normalisation, content extraction driven by the config | The config path; the extraction if your pages are not server-rendered (see `src/scraper/playwright_scraper.py`) |
-| [`src/etl/bronze_silver_gold.py`](src/etl/bronze_silver_gold.py) | The three layers in PySpark: Bronze joins raw text and metadata, Silver cleans and normalises, Gold chunks | Paths, schemas and the cleaning rules |
+| [`src/etl/bronze_silver_gold.py`](src/etl/bronze_silver_gold.py) | The three layers in PySpark: Bronze joins raw text and metadata, Silver cleans and normalises, Gold keeps the cleaned text per page (chunking happens later, in the embedder) | Paths, schemas and the cleaning rules |
 | [`src/embeddings/embedder.py`](src/embeddings/embedder.py) | `chunk_text` (size and overlap), `EmbeddingGenerator` and `ChromaVectorStore` | Chunk size and overlap, the embedding model, the collection |
 | [`src/common/llm_client.py`](src/common/llm_client.py) | One client for embeddings and completions: LiteLLM when installed, the Ollama Python client otherwise | The provider variables under "LLM Integration (LiteLLM)" |
 | [`src/common/lineage.py`](src/common/lineage.py) | `LineageTracker`: OpenLineage events with dataset helpers for MinIO, Spark and Chroma, sent to Marquez | The namespace and the Marquez URL |
@@ -262,7 +272,7 @@ Licensed under the [Apache License 2.0](LICENSE). Copyright 2025 Basant Bhattara
 
 ## LLM Integration (LiteLLM)
 
-This project uses [LiteLLM](https://github.com/BerriAI/litellm) as a unified client for both embeddings and text generation (completions). On container start the entrypoint script pulls the required models, so the API is ready on first request. You can switch to OpenAI or any other provider by adjusting environment variables.
+`src/common/llm_client.py` is the one client for both embeddings and text generation (completions). It uses [LiteLLM](https://github.com/BerriAI/litellm) when `litellm` is importable and the Ollama Python client otherwise. The images do not install `litellm`, so what runs is the Ollama Python client against the Ollama service in the compose file. On container start the entrypoint script pulls the required models, so the API is ready on first request. To use another provider, install `litellm` and set the variables below. The API's Prometheus labels report the configured `LITELLM_MODEL` (with any `ollama/` prefix removed).
 
 ### Example configuration for Ollama (local)
 

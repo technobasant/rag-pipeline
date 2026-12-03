@@ -8,10 +8,7 @@ from typing import Dict, Any
 
 from airflow import DAG
 from airflow.operators.python import PythonOperator
-from airflow.operators.bash import BashOperator
-from airflow.sensors.filesystem import FileSensor
-from airflow.utils.dates import days_ago
-from airflow.utils.task_group import TaskGroup
+import requests
 import structlog
 import pendulum
 
@@ -27,17 +24,25 @@ from src.common.config import config, setup_logging
 setup_logging(config.log_level, config.log_format)
 logger = structlog.get_logger(__name__)
 
+# A fixed start date: a start_date computed from today() moves on every parse of
+# the file, which gives the scheduler a different first interval each time.
+DAG_START_DATE = pendulum.datetime(2025, 1, 1, tz="UTC")
+
 # Default DAG arguments
 default_args = {
     'owner': 'data-team',
     'depends_on_past': False,
-    'start_date': pendulum.today('UTC').add(days=-1),
+    'start_date': DAG_START_DATE,
     'email_on_failure': False,
     'email_on_retry': False,
     'retries': 2,
     'retry_delay': timedelta(minutes=5),
-    'catchup': False
+    # A hung task (a stuck Spark job or model call) fails and retries instead of holding its slot forever.
+    'execution_timeout': timedelta(minutes=30),
 }
+
+# Seconds to wait for each service in the health check.
+HEALTH_CHECK_TIMEOUT_S = 5
 
 # Create DAG
 dag = DAG(
@@ -50,6 +55,29 @@ dag = DAG(
     start_date=default_args['start_date'],
     tags=['data-engineering', 'rag', 'scraping', 'etl', 'embeddings']
 )
+
+
+def check_service_health(**context) -> Dict[str, Any]:
+    """First task: fail fast, with a clear message, when a dependency is down."""
+    scheme = "https" if config.minio.secure else "http"
+    endpoints = {
+        'ollama': f"http://{config.ollama.host}:{config.ollama.port}/api/tags",
+        'chroma': f"http://{config.chroma.host}:{config.chroma.port}/api/v2/heartbeat",
+        'minio': f"{scheme}://{config.minio.endpoint}/minio/health/live",
+    }
+    status: Dict[str, str] = {}
+    for name, url in endpoints.items():
+        try:
+            response = requests.get(url, timeout=HEALTH_CHECK_TIMEOUT_S)
+            status[name] = 'ok' if response.status_code == 200 else f'HTTP {response.status_code}'
+        except requests.RequestException as e:
+            status[name] = f'unreachable: {e}'
+        logger.info("Service health", service=name, url=url, status=status[name])
+
+    down = {name: state for name, state in status.items() if state != 'ok'}
+    if down:
+        raise RuntimeError(f"Health check failed, services not ready: {down}")
+    return status
 
 
 def scrape_websites(**context) -> Dict[str, Any]:
@@ -226,23 +254,20 @@ def validate_pipeline_completion(**context) -> Dict[str, Any]:
         
         logger.info("Pipeline validation completed", summary=pipeline_summary)
         
-        # Test RAG API functionality
-        try:
-            # Import heavy modules inside task function
-            from src.embeddings.embedder import EmbeddingPipeline
-            test_pipeline = EmbeddingPipeline()
-            test_result = test_pipeline.query_embeddings("What is Python?", n_results=3)
-            
-            if test_result and test_result.get('documents'):
-                pipeline_summary['rag_test'] = 'passed'
-                logger.info("RAG API test passed")
-            else:
-                pipeline_summary['rag_test'] = 'failed - no results'
-                logger.warning("RAG API test failed - no results returned")
-                
-        except Exception as e:
-            pipeline_summary['rag_test'] = f'failed - {str(e)}'
-            logger.error("RAG API test failed", error=str(e))
+        # Test retrieval end to end: a failure here fails the run, because a
+        # pipeline whose collection cannot answer a query is not complete.
+        from src.embeddings.embedder import EmbeddingPipeline
+        test_pipeline = EmbeddingPipeline()
+        test_result = test_pipeline.query_embeddings("What is Python?", n_results=3)
+
+        # Chroma returns one list of documents per query, so [[]] means no hit.
+        documents = (test_result or {}).get('documents') or [[]]
+        if not documents[0]:
+            raise ValueError("RAG test query returned no sources")
+
+        pipeline_summary['rag_test'] = 'passed'
+        pipeline_summary['rag_test_sources'] = len(documents[0])
+        logger.info("RAG API test passed", sources=len(documents[0]))
         
         return pipeline_summary
         
@@ -332,15 +357,15 @@ with dag:
     )
     notify_task.doc = """Sends a notification upon successful pipeline completion."""
 
-    health_check_task = BashOperator(
+    health_check_task = PythonOperator(
         task_id="health_check",
-        bash_command="echo 'Health check: All systems nominal'",
+        python_callable=check_service_health,
         dag=dag,
     )
-    health_check_task.doc = """Performs a health check on all pipeline components and dependencies."""
+    health_check_task.doc = """Checks that Ollama (/api/tags), Chroma (/api/v2/heartbeat) and MinIO (/minio/health/live) answer within a timeout. Fails the run when any of them is down."""
 
     # Set dependencies
-    scrape_task >> bronze_task >> silver_task >> gold_task >> embedding_task >> validate_task >> notify_task >> health_check_task
+    health_check_task >> scrape_task >> bronze_task >> silver_task >> gold_task >> embedding_task >> validate_task >> notify_task
 
 # Add task documentation
 dag.doc_md = """
@@ -350,17 +375,17 @@ This DAG orchestrates the complete data pipeline from web scraping to RAG-ready 
 
 ## Pipeline Flow
 
-1. **Health Check** - Verify all services are running
+1. **Health Check** - Fail the run unless Ollama, Chroma and MinIO answer
 2. **Web Scraping** - Scrape configured websites and store raw data
 3. **ETL Transformations** - Transform data through Bronze → Silver → Gold layers
 4. **Embedding Generation** - Generate vector embeddings and store in Chroma
-5. **Validation** - Validate pipeline completion and test RAG functionality
+5. **Validation** - Validate pipeline completion; fails if the test RAG query returns no sources
 6. **Notification** - Send completion notification with summary
 
 ## Data Flow
 
 ```
-Raw Web Pages → MinIO /raw → Bronze (Delta) → Silver (Delta) → Gold (Delta) → Chroma (Vectors) → RAG API
+Raw Web Pages → MinIO /raw → Bronze (Parquet) → Silver (Parquet) → Gold (Parquet, newest scrape per URL) → Chroma (Vectors) → RAG API
 ```
 
 ## Configuration
@@ -368,7 +393,9 @@ Raw Web Pages → MinIO /raw → Bronze (Delta) → Silver (Delta) → Gold (Del
 - **Schedule**: Daily
 - **Max Active Runs**: 1 (prevents overlapping runs)
 - **Retries**: 2 with 5-minute delay
+- **Task timeout**: 30 minutes
 - **Catchup**: Disabled
+- **Start date**: 2025-01-01 (UTC), fixed
 
 ## Monitoring
 

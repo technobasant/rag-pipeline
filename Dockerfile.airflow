@@ -10,11 +10,41 @@ RUN apt-get update && apt-get install -y build-essential default-jre curl wget p
 
 USER airflow
 
-# Copy requirements
+# Python dependencies, in two steps.
+#
+# 1. airflow/requirements.txt is installed under the constraints Airflow
+#    publishes for this release and Python minor (2.8.1 on 3.11), so the
+#    providers and their dependencies resolve to the set Airflow tested. Every
+#    line is pinned; bump them together with the base image.
+# 2. Five packages cannot be installed under those constraints, because their
+#    releases need newer dependencies than the constraint file allows (checked
+#    with `pip install --dry-run` in this base image):
+#      chromadb-client 1.5.9              needs orjson>=3.9.12   (constraint 3.9.10)
+#      openlineage-python 1.35.0          needs httpx>=0.27, requests>=2.32.4
+#                                         (constraints 0.23.3, 2.31.0)
+#      openlineage-integration-common     needs openlineage-sql==1.35.0 (constraint 1.7.0)
+#      ollama 0.6.4                       needs httpx>=0.27      (constraint 0.23.3)
+#      pyspark 3.5.5                      matches the Spark image, constraint is 3.5.0
+#    They are installed on their own, after step 1, with no constraints and no
+#    --force flag, so pip raises the shared dependencies they need (httpx,
+#    httpcore, requests, orjson, pydantic). The full `chromadb` package
+#    (kubernetes>=28.1.0, constraint 23.6.0) is not installed here: only
+#    HttpClient and Settings are used, which chromadb-client provides under the
+#    same import name and at the same version as the chromadb/chroma server in
+#    docker-compose.yaml.
+ARG AIRFLOW_CONSTRAINTS_URL=https://raw.githubusercontent.com/apache/airflow/constraints-2.8.1/constraints-3.11.txt
 COPY airflow/requirements.txt /requirements.txt
-
-# Install Python dependencies
-RUN pip install --no-cache-dir -r /requirements.txt
+RUN pip install --no-cache-dir --constraint "${AIRFLOW_CONSTRAINTS_URL}" -r /requirements.txt \
+ && pip install --no-cache-dir \
+      chromadb-client==1.5.9 \
+      openlineage-python==1.35.0 \
+      openlineage-integration-common==1.35.0 \
+      ollama==0.6.4 \
+      pyspark==3.5.5 \
+      httpx==0.29.0 \
+      httpcore==1.0.9 \
+      requests==2.34.2 \
+      orjson==3.13.0
 
 # Copy source code
 COPY ./src /opt/airflow/src

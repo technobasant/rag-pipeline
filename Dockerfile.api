@@ -1,4 +1,6 @@
-FROM python:3.11-slim
+# Patch release and Debian release pinned (the digest of python:3.11-slim at the
+# time of writing); bump both together.
+FROM python:3.11.18-slim-trixie
 
 WORKDIR /app
 
@@ -27,4 +29,4 @@ ENV PYTHONPATH=/app/src
 EXPOSE 8001
 
 # Run FastAPI
-CMD ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8001", "--reload"]
+CMD ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8001"]
